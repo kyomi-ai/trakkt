@@ -104,6 +104,12 @@ pub async fn verify_refresh_token(
     let is_pg = pool.is_postgres();
     let now = sql_compat::now(is_pg);
     let bt = sql_compat::bool_true(is_pg);
+    // SQLite stores timestamps as text; chrono-bound values and SQL's current
+    // timestamp use different separators, so compare their chronological values.
+    // A lexicographic compare lets every same-day expiry through: 'T' sorts
+    // after the space `datetime('now')` renders.
+    let expiry = if is_pg { "rt.expires_at" } else { "julianday(rt.expires_at)" };
+    let current = if is_pg { now } else { "julianday('now')" };
 
     // Fetch the token + user data in one query (include replaced_at and family_id)
     let sql = format!(
@@ -113,7 +119,7 @@ pub async fn verify_refresh_token(
          JOIN users u ON u.user_id = rt.user_id \
          WHERE rt.token_hash = $1 \
            AND rt.is_active = {bt} \
-           AND rt.expires_at > {now}"
+           AND {expiry} > {current}"
     );
     let row = trakkt_core::db_fetch_optional!(
         pool, RefreshTokenWithUser, &sql, &token_hash
@@ -378,13 +384,17 @@ pub async fn get_user_sessions(
     } else {
         // SQLite: replaced_at IS NULL already gives us one token per family
         // (the current non-replaced token). No DISTINCT ON needed.
+        // Timestamps are text with different separators (chrono binds RFC3339
+        // with a 'T', `datetime('now')` uses a space), so compare their
+        // chronological values instead of sorting them as strings.
         format!(
             "SELECT rt.token_id, rt.token_hash, rt.family_id, rt.created_at, rt.last_used, \
                     rt.expires_at, rt.user_agent, rt.ip_address, rt.country_code, \
                     oc.name AS oauth_client_name \
              FROM refresh_tokens rt \
              LEFT JOIN oauth_clients oc ON rt.oauth_client_id = oc.client_id \
-             WHERE rt.user_id = $1 AND rt.is_active = {bt} AND rt.expires_at > {now} \
+             WHERE rt.user_id = $1 AND rt.is_active = {bt} \
+                   AND julianday(rt.expires_at) > julianday('now') \
                    AND rt.replaced_at IS NULL \
              ORDER BY COALESCE(rt.last_used, '1970-01-01') DESC"
         )
@@ -457,10 +467,14 @@ pub async fn verify_verification_token(
     let now = sql_compat::now(is_pg);
     let bf = sql_compat::bool_false(is_pg);
     let bt = sql_compat::bool_true(is_pg);
+    // SQLite stores timestamps as text; chrono-bound values and SQL's current
+    // timestamp use different separators, so compare their chronological values.
+    let expiry = if is_pg { "expires_at" } else { "julianday(expires_at)" };
+    let current = if is_pg { now } else { "julianday('now')" };
 
     let fetch_sql = format!(
         "SELECT * FROM verification_tokens \
-         WHERE token_type = $1 AND used = {bf} AND expires_at > {now}"
+         WHERE token_type = $1 AND used = {bf} AND {expiry} > {current}"
     );
     let tokens = trakkt_core::db_fetch_all!(pool, VerificationToken, &fetch_sql, token_type)?;
 
