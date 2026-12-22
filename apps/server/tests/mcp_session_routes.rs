@@ -44,7 +44,7 @@ const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
 /// (`apps/server/src/lib.rs:83`), so the path under test is the real one.
 fn app(state: AppState) -> Router {
     Router::new()
-        .nest("/mcp", routes::mcp::routes())
+        .nest("/mcp", routes::mcp::routes(&state))
         .with_state(state)
 }
 

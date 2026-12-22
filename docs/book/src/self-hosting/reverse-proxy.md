@@ -53,6 +53,7 @@ server {
 
 | Directive | Purpose |
 |-----------|---------|
+| `proxy_set_header X-Forwarded-Proto` | Required: the proxy must send `X-Forwarded-Proto`, because MCP sign-in builds its public addresses from it |
 | `proxy_http_version 1.1` | Required for WebSocket upgrades (HTTP/1.0 does not support `Upgrade`) |
 | `proxy_set_header Upgrade` | Passes the WebSocket upgrade request to Trakkt |
 | `proxy_set_header Connection "upgrade"` | Tells nginx to switch protocols |

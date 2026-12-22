@@ -62,6 +62,7 @@ JWT-authenticated users have full access (equivalent to all scopes).
 |----------|---------|
 | `/.well-known/oauth-authorization-server` | OAuth 2.0 server metadata discovery |
 | `/.well-known/oauth-protected-resource` | Protected resource metadata |
+| `/.well-known/oauth-protected-resource/mcp` | Metadata for the `/mcp` endpoint, named in the MCP `401` challenge |
 | `/api/v1/oauth/register` | Dynamic client registration |
 | `/api/v1/oauth/authorize` | Authorization endpoint |
 | `/api/v1/oauth/token` | Token exchange |

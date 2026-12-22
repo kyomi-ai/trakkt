@@ -8,6 +8,7 @@
 //! - OpenID Connect Discovery (`.well-known/openid-configuration`)
 //! - RFC 7591: Dynamic Client Registration (`/api/v1/oauth/register`)
 //! - OAuth 2.0 Authorization Code Flow (`/api/v1/oauth/authorize`, `/api/v1/oauth/token`)
+//! - RFC 9207: the `iss` parameter on every authorization response
 //!
 //! All token creation reuses `trakkt_auth::jwt`, `trakkt_auth::token_service`, and
 //! `trakkt_auth::redis_ops` — no credential logic is duplicated.
@@ -23,8 +24,10 @@ use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use trakkt_auth::{jwt, redis_ops, token_service, user_service};
+use url::form_urlencoded;
 
 use crate::state::AppState;
+use trakkt_core::Config;
 
 /// Keep handler errors small while preserving their complete HTTP responses.
 struct OAuthError(Box<Response>);
@@ -79,12 +82,16 @@ pub fn routes() -> Router<AppState> {
 // Shared helpers
 // ===========================================================================
 
-/// Build the base URL from request headers (X-Forwarded-Proto + Host).
+/// The server's public origin as this client sees it (X-Forwarded-Proto + Host).
+///
+/// The 401 challenge, the protected resource, the issuer and the `iss` of
+/// authorization responses are all built from it: strict clients compare them
+/// exactly.
 ///
 /// When behind nginx/proxy, the client's actual URL may differ from `config.base_url`.
 /// MCP clients (Cursor) validate that the protected resource URL matches
 /// the URL they connected to, so we must return the URL as seen by the client.
-fn base_url_from_request(headers: &HeaderMap, state: &AppState) -> String {
+pub(crate) fn public_base_url(headers: &HeaderMap, config: &Config) -> String {
     let scheme = headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
@@ -93,8 +100,7 @@ fn base_url_from_request(headers: &HeaderMap, state: &AppState) -> String {
         .get("host")
         .and_then(|v| v.to_str().ok())
         .unwrap_or_else(|| {
-            state
-                .config
+            config
                 .base_url
                 .trim_start_matches("https://")
                 .trim_start_matches("http://")
@@ -114,6 +120,7 @@ fn oauth_metadata(base: &str) -> serde_json::Value {
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "token_endpoint_auth_methods_supported": ["none"],
         "code_challenge_methods_supported": ["S256"],
+        "authorization_response_iss_parameter_supported": true,
     })
 }
 
@@ -132,8 +139,9 @@ async fn oauth_authorization_server_metadata(
     if state.config.is_personal() {
         return Err(StatusCode::NOT_FOUND);
     }
-    Ok(Json(oauth_metadata(&base_url_from_request(
-        &headers, &state,
+    Ok(Json(oauth_metadata(&public_base_url(
+        &headers,
+        &state.config,
     ))))
 }
 
@@ -147,7 +155,7 @@ async fn oauth_protected_resource_metadata(
     if state.config.is_personal() {
         return Err(StatusCode::NOT_FOUND);
     }
-    let base = base_url_from_request(&headers, &state);
+    let base = public_base_url(&headers, &state.config);
     Ok(Json(json!({
         "resource": base,
         "authorization_servers": [base],
@@ -167,7 +175,7 @@ async fn oauth_protected_resource_metadata_with_path(
     if state.config.is_personal() {
         return Err(StatusCode::NOT_FOUND);
     }
-    let base = base_url_from_request(&headers, &state);
+    let base = public_base_url(&headers, &state.config);
     Ok(Json(json!({
         "resource": format!("{base}/{path}"),
         "authorization_servers": [base],
@@ -186,7 +194,7 @@ async fn openid_configuration(
     if state.config.is_personal() {
         return Err(StatusCode::NOT_FOUND);
     }
-    let mut meta = oauth_metadata(&base_url_from_request(&headers, &state));
+    let mut meta = oauth_metadata(&public_base_url(&headers, &state.config));
     if let Some(obj) = meta.as_object_mut() {
         obj.insert("subject_types_supported".into(), json!(["public"]));
     }
@@ -208,7 +216,7 @@ pub async fn mcp_openid_configuration(
     if state.config.is_personal() {
         return Err(StatusCode::NOT_FOUND);
     }
-    let mut meta = oauth_metadata(&base_url_from_request(&headers, &state));
+    let mut meta = oauth_metadata(&public_base_url(&headers, &state.config));
     if let Some(obj) = meta.as_object_mut() {
         obj.insert("subject_types_supported".into(), json!(["public"]));
     }
@@ -288,6 +296,9 @@ async fn oauth_authorize(
             "redirect_uri": params.redirect_uri,
             "state": params.state,
             "scope": params.scope,
+            // `/authorize/continue` is called on the login page's host, which
+            // need not be the one this client discovered.
+            "issuer": public_base_url(&headers, &state.config),
             "created_at": Utc::now().to_rfc3339(),
         });
         redis_ops::store_oauth_state(&state.kv, "oauth_pending", &oauth_state, &state_data)
@@ -322,10 +333,12 @@ async fn oauth_authorize(
             (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
         })?;
 
-    let mut redirect_url = format!("{}?code={}", params.redirect_uri, auth_code);
-    if let Some(st) = &params.state {
-        redirect_url.push_str(&format!("&state={st}"));
-    }
+    let redirect_url = authorization_response_url(
+        &params.redirect_uri,
+        ("code", &auth_code),
+        params.state.as_deref(),
+        &public_base_url(&headers, &state.config),
+    );
 
     tracing::info!(
         user_id = %user_id,
@@ -381,6 +394,18 @@ async fn oauth_authorize_continue(
         return Ok(Redirect::to(&redirect).into_response());
     };
 
+    let Some(issuer) = oauth_params["issuer"].as_str() else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid_request",
+                "error_description": "This sign-in request is no longer valid. Start the sign-in again from your MCP client.",
+            })),
+        )
+            .into_response()
+            .into());
+    };
+
     // Validate client still exists
     let client_id = oauth_params["client_id"].as_str().unwrap_or("");
     let redirect_uri = oauth_params["redirect_uri"].as_str().unwrap_or("");
@@ -410,10 +435,8 @@ async fn oauth_authorize_continue(
             (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
         })?;
 
-    let mut redirect_url = format!("{redirect_uri}?code={auth_code}");
-    if let Some(st) = original_state {
-        redirect_url.push_str(&format!("&state={st}"));
-    }
+    let redirect_url =
+        authorization_response_url(redirect_uri, ("code", &auth_code), original_state, issuer);
 
     tracing::info!(
         user_id = %user_id,
@@ -422,6 +445,34 @@ async fn oauth_authorize_continue(
     );
 
     Ok(Redirect::to(&redirect_url).into_response())
+}
+
+/// Add the authorization response parameters to the client's redirect URI.
+///
+/// The URI is kept byte for byte as registered, including any query it already
+/// has; the parameters are form-encoded, as RFC 6749 section 4.1.2 requires.
+fn authorization_response_url(
+    redirect_uri: &str,
+    (name, value): (&str, &str),
+    client_state: Option<&str>,
+    issuer: &str,
+) -> String {
+    let (target, fragment) = match redirect_uri.find('#') {
+        Some(index) => redirect_uri.split_at(index),
+        None => (redirect_uri, ""),
+    };
+    let mut url = target.to_owned();
+    url.push(if target.contains('?') { '&' } else { '?' });
+    let query_start = url.len();
+    let mut query = form_urlencoded::Serializer::for_suffix(url, query_start);
+    query.append_pair(name, value);
+    if let Some(client_state) = client_state {
+        query.append_pair("state", client_state);
+    }
+    query.append_pair("iss", issuer);
+    let mut url = query.finish();
+    url.push_str(fragment);
+    url
 }
 
 // ===========================================================================
@@ -787,6 +838,7 @@ struct ClientRegistrationResponse {
     logo_uri: Option<String>,
     grant_types: Vec<String>,
     response_types: Vec<String>,
+    token_endpoint_auth_method: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     scope: Option<String>,
 }
@@ -870,6 +922,8 @@ async fn register_client(
         logo_uri: registration.logo_uri,
         grant_types,
         response_types,
+        // Every registered client is public, whatever it asked for.
+        token_endpoint_auth_method: "none",
         scope: Some("mcp".into()),
     }))
 }
@@ -1027,6 +1081,25 @@ mod tests {
             "https://app.trakkt.dev/api/v1/oauth/register"
         );
         assert_eq!(meta["code_challenge_methods_supported"], json![["S256"]]);
+    }
+
+    #[test]
+    fn authorization_response_url_keeps_the_parameters_in_the_query() {
+        for (redirect_uri, expected) in [
+            (
+                "https://a.test/cb#part",
+                "https://a.test/cb?code=c&iss=https%3A%2F%2Ft.test#part",
+            ),
+            (
+                "https://a.test/cb?x=1#part",
+                "https://a.test/cb?x=1&code=c&iss=https%3A%2F%2Ft.test#part",
+            ),
+        ] {
+            assert_eq!(
+                authorization_response_url(redirect_uri, ("code", "c"), None, "https://t.test"),
+                expected
+            );
+        }
     }
 
     #[test]

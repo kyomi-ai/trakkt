@@ -80,7 +80,7 @@ pub fn build_router(state: state::AppState) -> Router {
         .nest("/api/v1", routes::rest::rest_router())
         .nest("/api/v1/teams", routes::team_icon::routes())
         .nest("/webhooks", routes::billing::routes().merge(routes::github::routes()))
-        .nest("/mcp", routes::mcp::routes())
+        .nest("/mcp", routes::mcp::routes(&state))
         .merge(routes::oauth::well_known_routes())
         .nest("/api/v1/oauth", routes::oauth::routes())
         .route("/ws/connect/agent", axum::routing::get(routes::connect::agent_ws_handler))
