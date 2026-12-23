@@ -55,7 +55,7 @@ kode-leptos = { version = "=0.5.5", path = "../../vendor/kode-leptos" }
 
 # Browser DOM access
 web-sys = { version = "0.3", features = [
-    "Window", "Document", "HtmlElement", "HtmlInputElement",
+    "Window", "Document", "PageTransitionEvent", "HtmlElement", "HtmlInputElement",
     "Element", "EventTarget", "Node",
     "KeyboardEvent", "DomTokenList", "MediaQueryList", "Location",
     "Navigator", "Storage",

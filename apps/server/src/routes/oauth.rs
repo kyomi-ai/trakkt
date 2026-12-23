@@ -10,6 +10,9 @@
 //! - OAuth 2.0 Authorization Code Flow (`/api/v1/oauth/authorize`, `/api/v1/oauth/token`)
 //! - RFC 9207: the `iss` parameter on every authorization response
 //!
+//! A code is issued when the signed-in user allows the app on the approval
+//! page (see [`consent`]).
+//!
 //! All token creation reuses `trakkt_auth::jwt`, `trakkt_auth::token_service`, and
 //! `trakkt_auth::redis_ops` — no credential logic is duplicated.
 
@@ -25,6 +28,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use trakkt_auth::{jwt, redis_ops, token_service, user_service};
 use url::form_urlencoded;
+
+mod consent;
+
+use consent::{Approver, AuthorizationRequest, Decision, DecisionForm, Visitor};
 
 use crate::state::AppState;
 use trakkt_core::Config;
@@ -72,7 +79,10 @@ pub fn well_known_routes() -> Router<AppState> {
 /// Build the OAuth action router (mounted under /api/v1/oauth).
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/authorize", get(oauth_authorize))
+        .route(
+            "/authorize",
+            get(oauth_authorize).post(oauth_authorize_decision),
+        )
         .route("/authorize/continue", get(oauth_authorize_continue))
         .route("/token", post(oauth_token))
         .route("/register", post(register_client))
@@ -245,7 +255,7 @@ fn default_response_type() -> String {
 ///
 /// 1. Validate client_id and redirect_uri
 /// 2. If user not logged in -> redirect to Trakkt login with return URL
-/// 3. If user logged in -> generate auth code, redirect to client
+/// 3. If user logged in -> show the approval page
 async fn oauth_authorize(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -269,84 +279,45 @@ async fn oauth_authorize(
     validate_redirect_uri(&client.redirect_uris, &params.redirect_uri)
         .map_err(|e| e.into_response())?;
 
-    // Check if user is logged in (via cookie)
-    let cookie_name = &trakkt_core::constants::get().cookies.access_token_name;
-    let access_token = trakkt_auth::cookies::get_cookie_value(&headers, cookie_name);
-
-    let mut user_id = None;
-    let mut workspace_id = None;
-
-    if let Some(token) = access_token
-        && let Ok(decoded) = jwt::validate_token(token, &state.config.jwt_secret)
-    {
-        user_id = Some(decoded.claims.sub.clone());
-        workspace_id = decoded
-            .claims
-            .extra
-            .get("workspace_id")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-    }
-
-    // If not logged in, redirect to login
-    let Some(user_id) = user_id else {
-        let oauth_state = redis_ops::generate_token();
-        let state_data = json!({
-            "client_id": params.client_id,
-            "redirect_uri": params.redirect_uri,
-            "state": params.state,
-            "scope": params.scope,
-            // `/authorize/continue` is called on the login page's host, which
-            // need not be the one this client discovered.
-            "issuer": public_base_url(&headers, &state.config),
-            "created_at": Utc::now().to_rfc3339(),
-        });
-        redis_ops::store_oauth_state(&state.kv, "oauth_pending", &oauth_state, &state_data)
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, "Failed to store OAuth pending state");
-                (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
-            })?;
-
-        let login_url = format!(
-            "{}/login?oauth_continue={}",
-            state.config.frontend_url.trim_end_matches('/'),
-            oauth_state
-        );
-        return Ok(Redirect::to(&login_url).into_response());
+    let origin = public_base_url(&headers, &state.config);
+    let request = AuthorizationRequest {
+        client_id: params.client_id,
+        redirect_uri: params.redirect_uri,
+        state: params.state,
+        scope: params.scope,
+        issuer: origin.clone(),
     };
 
-    // User is logged in — generate auth code
-    let auth_code = redis_ops::generate_token();
-    let code_data = json!({
-        "user_id": user_id,
-        "workspace_id": workspace_id,
-        "client_id": params.client_id,
-        "redirect_uri": params.redirect_uri,
-        "scope": params.scope,
-        "created_at": Utc::now().to_rfc3339(),
-    });
-    redis_ops::store_oauth_state(&state.kv, "oauth_code", &auth_code, &code_data)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "Failed to store OAuth auth code");
-            (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
-        })?;
+    match consent::visitor(&state, &headers).await? {
+        Visitor::Approver(approver) => {
+            Ok(consent::approval_page(&state, approver, client.name, request, origin).await?)
+        }
+        Visitor::WithoutWorkspace => Ok(consent::without_workspace_page(&state).await),
+        // If not logged in, redirect to login
+        Visitor::SignedOut => {
+            // The pending request keeps the issuer: `/authorize/continue` is
+            // called on the login page's host, which need not be the one this
+            // client discovered.
+            let oauth_state = redis_ops::generate_token();
+            let state_data = serde_json::to_value(&request).map_err(|e| {
+                tracing::error!(error = %e, "Failed to encode OAuth pending state");
+                (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
+            })?;
+            redis_ops::store_oauth_state(&state.kv, "oauth_pending", &oauth_state, &state_data)
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, "Failed to store OAuth pending state");
+                    (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
+                })?;
 
-    let redirect_url = authorization_response_url(
-        &params.redirect_uri,
-        ("code", &auth_code),
-        params.state.as_deref(),
-        &public_base_url(&headers, &state.config),
-    );
-
-    tracing::info!(
-        user_id = %user_id,
-        client_id = %params.client_id,
-        "OAuth authorize: redirecting to client"
-    );
-
-    Ok(Redirect::to(&redirect_url).into_response())
+            let login_url = format!(
+                "{}/login?oauth_continue={}",
+                state.config.frontend_url.trim_end_matches('/'),
+                oauth_state
+            );
+            Ok(Redirect::to(&login_url).into_response())
+        }
+    }
 }
 
 /// `GET /api/v1/oauth/authorize/continue` — Post-login OAuth continuation.
@@ -361,90 +332,100 @@ async fn oauth_authorize_continue(
     Query(params): Query<AuthorizeContinueParams>,
 ) -> Result<Response, OAuthError> {
     // Check authentication FIRST, before consuming the state.
-    let cookie_name = &trakkt_core::constants::get().cookies.access_token_name;
-    let access_token = trakkt_auth::cookies::get_cookie_value(&headers, cookie_name)
-        .ok_or_else(|| (StatusCode::UNAUTHORIZED, "Not logged in").into_response())?;
-
-    let decoded = jwt::validate_token(access_token, &state.config.jwt_secret)
-        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid session").into_response())?;
-
-    let user_id = decoded.claims.sub.clone();
-    let workspace_id = decoded
-        .claims
-        .extra
-        .get("workspace_id")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+    let approver: Approver = match consent::visitor(&state, &headers).await? {
+        Visitor::Approver(approver) => approver,
+        Visitor::WithoutWorkspace => return Ok(consent::without_workspace_page(&state).await),
+        Visitor::SignedOut => {
+            return Err((StatusCode::UNAUTHORIZED, "Not logged in")
+                .into_response()
+                .into());
+        }
+    };
 
     // Now that we've verified auth, consume the state
-    let oauth_params = redis_ops::verify_oauth_state(&state.kv, "oauth_pending", &params.state)
+    let pending = redis_ops::verify_oauth_state(&state.kv, "oauth_pending", &params.state)
         .await
         .map_err(|e| {
             tracing::error!(error = %e, "Failed to verify OAuth pending state");
             (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
         })?;
 
-    let Some(oauth_params) = oauth_params else {
-        // State was likely already consumed — show friendly message
-        tracing::info!("OAuth authorize/continue: state not found (likely already consumed)");
-        let redirect = format!(
-            "{}/oauth-complete",
-            state.config.frontend_url.trim_end_matches('/')
-        );
-        return Ok(Redirect::to(&redirect).into_response());
-    };
-
-    let Some(issuer) = oauth_params["issuer"].as_str() else {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": "invalid_request",
-                "error_description": "This sign-in request is no longer valid. Start the sign-in again from your MCP client.",
-            })),
-        )
-            .into_response()
-            .into());
+    // Gone (expired or already used), or stored without an issuer: there is
+    // nothing to approve.
+    let Some(request) =
+        pending.and_then(|pending| serde_json::from_value::<AuthorizationRequest>(pending).ok())
+    else {
+        tracing::info!("OAuth authorize/continue: no usable pending sign-in");
+        return Ok(consent::expired_page(&state).await);
     };
 
     // Validate client still exists
-    let client_id = oauth_params["client_id"].as_str().unwrap_or("");
-    let redirect_uri = oauth_params["redirect_uri"].as_str().unwrap_or("");
-    let original_state = oauth_params["state"].as_str();
-    let scope = oauth_params["scope"].as_str();
-
-    let client = lookup_active_client(&state, client_id)
+    let client = lookup_active_client(&state, &request.client_id)
         .await
         .map_err(|e| e.into_response())?;
 
-    validate_redirect_uri(&client.redirect_uris, redirect_uri).map_err(|e| e.into_response())?;
+    validate_redirect_uri(&client.redirect_uris, &request.redirect_uri)
+        .map_err(|e| e.into_response())?;
 
-    // Generate auth code
-    let auth_code = redis_ops::generate_token();
-    let code_data = json!({
-        "user_id": user_id,
-        "workspace_id": workspace_id,
-        "client_id": client_id,
-        "redirect_uri": redirect_uri,
-        "scope": scope,
-        "created_at": Utc::now().to_rfc3339(),
-    });
-    redis_ops::store_oauth_state(&state.kv, "oauth_code", &auth_code, &code_data)
+    let origin = public_base_url(&headers, &state.config);
+    consent::approval_page(&state, approver, client.name, request, origin).await
+}
+
+/// `POST /api/v1/oauth/authorize` — the user's answer on the approval page.
+///
+/// Allow sends the client an authorization code, Cancel `access_denied`.
+async fn oauth_authorize_decision(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<DecisionForm>,
+) -> Result<Response, OAuthError> {
+    let decided = consent::take_decision(&state, &headers, form).await?;
+    let request = &decided.request;
+
+    // The client may have been removed while the page was open.
+    let client = lookup_active_client(&state, &request.client_id)
         .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "Failed to store OAuth auth code");
-            (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
-        })?;
+        .map_err(|e| e.into_response())?;
+    validate_redirect_uri(&client.redirect_uris, &request.redirect_uri)
+        .map_err(|e| e.into_response())?;
 
-    let redirect_url =
-        authorization_response_url(redirect_uri, ("code", &auth_code), original_state, issuer);
+    let (name, value) = match decided.decision {
+        Decision::Allow => {
+            let auth_code = redis_ops::generate_token();
+            let code_data = json!({
+                "user_id": decided.user_id,
+                "workspace_id": decided.workspace_id,
+                "client_id": request.client_id,
+                "redirect_uri": request.redirect_uri,
+                "scope": request.scope,
+                "created_at": Utc::now().to_rfc3339(),
+            });
+            redis_ops::store_oauth_state(&state.kv, "oauth_code", &auth_code, &code_data)
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, "Failed to store OAuth auth code");
+                    (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
+                })?;
+            ("code", auth_code)
+        }
+        Decision::Deny => ("error", "access_denied".to_owned()),
+    };
 
-    tracing::info!(
-        user_id = %user_id,
-        client_id = %client_id,
-        "OAuth continue: redirecting to client"
+    let target = authorization_response_url(
+        &request.redirect_uri,
+        (name, &value),
+        request.state.as_deref(),
+        &request.issuer,
     );
 
-    Ok(Redirect::to(&redirect_url).into_response())
+    tracing::info!(
+        user_id = %decided.user_id,
+        client_id = %request.client_id,
+        decision = ?decided.decision,
+        "OAuth authorize: returning to client"
+    );
+
+    consent::return_page(&state, target).await
 }
 
 /// Add the authorization response parameters to the client's redirect URI.
@@ -708,13 +689,17 @@ async fn handle_refresh_token(
         token_service::RefreshTokenVerifyResult::TheftDetected { .. } => {
             return Err((
                 StatusCode::BAD_REQUEST,
-                Json(json!({"error": "invalid_grant", "error_description": "refresh token revoked"})),
+                Json(
+                    json!({"error": "invalid_grant", "error_description": "refresh token revoked"}),
+                ),
             ));
         }
         token_service::RefreshTokenVerifyResult::Invalid => {
             return Err((
                 StatusCode::BAD_REQUEST,
-                Json(json!({"error": "invalid_grant", "error_description": "refresh token invalid or expired"})),
+                Json(
+                    json!({"error": "invalid_grant", "error_description": "refresh token invalid or expired"}),
+                ),
             ));
         }
     };
@@ -794,7 +779,9 @@ async fn handle_refresh_token(
     if !renewed {
         return Err((
             StatusCode::BAD_REQUEST,
-            Json(json!({"error": "invalid_grant", "error_description": "refresh token invalid or expired"})),
+            Json(
+                json!({"error": "invalid_grant", "error_description": "refresh token invalid or expired"}),
+            ),
         ));
     }
 
@@ -1039,7 +1026,7 @@ mod tests {
                 Json(json!({"error": "Unsupported grant_type: invalid"})),
             )
                 .into_response(),
-            Redirect::to("https://example.com/oauth-complete").into_response(),
+            Redirect::to("https://example.com/callback").into_response(),
         ];
 
         for response in responses {

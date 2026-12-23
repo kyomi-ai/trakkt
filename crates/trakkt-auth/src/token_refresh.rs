@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Shared refresh-token flow used by both the explicit `POST /auth/refresh`
+//! Shared web session refresh-token flow used by both the explicit `POST /auth/refresh`
 //! REST endpoint and the transparent auto-refresh middleware.
 //!
 //! This module encapsulates the pure token-minting + rotation logic so that
@@ -41,6 +41,14 @@ pub async fn refresh_tokens(
     refresh_token_value: &str,
     device: &DeviceInfo,
 ) -> trakkt_core::Result<RefreshedTokens> {
+    // A web session is continued by its own tokens. Checked before verification,
+    // which writes.
+    if token_service::is_oauth_client_token(db, refresh_token_value).await? {
+        return Err(trakkt_core::Error::Unauthorized(
+            "Invalid or expired refresh token".into(),
+        ));
+    }
+
     // Verify refresh token (handles grace period + theft detection)
     let verify_result = token_service::verify_refresh_token(db, refresh_token_value).await?;
 

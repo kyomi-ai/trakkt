@@ -14,7 +14,6 @@ use crate::pages::auth::{
     account_recovery_complete::AccountRecoveryCompletePage,
     google_callback::GoogleCallbackPage,
     login::LoginPage,
-    oauth_complete::OAuthCompletePage,
     passkey_recovery::PasskeyRecoveryPage,
     passkey_recovery_complete::PasskeyRecoveryCompletePage,
     passkey_signup_complete::PasskeySignupCompletePage,
@@ -105,7 +104,6 @@ pub fn App() -> impl IntoView {
                 <Route path=path!("/auth/passkey-signup") view=PasskeySignupCompletePage/>
                 <Route path=path!("/auth/recover-passkey") view=PasskeyRecoveryPage/>
                 <Route path=path!("/auth/recover-passkey/complete") view=PasskeyRecoveryCompletePage/>
-                <Route path=path!("/oauth-complete") view=OAuthCompletePage/>
 
                 // GitHub callbacks handle signed-out direct installs without losing the candidate.
                 <Route path=path!("/integrations/github/callback") view=GitHubCallbackPage/>

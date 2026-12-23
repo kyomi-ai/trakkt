@@ -65,6 +65,18 @@ If running in personal mode (`TRAKKT_MODE=personal`), you do not need any authen
 }
 ```
 
+## Sign-in Errors
+
+### "Sign-in request expired"
+
+**Symptoms:** The browser shows this page instead of returning to your app.
+
+**Causes and fixes:**
+
+- **The approval page was open too long, or answered twice.** It is valid for five minutes and can be answered once. Start the sign-in again from your app.
+- **You switched account or workspace** while the page was open. Start the sign-in again.
+- **A reverse proxy rewrites the request.** Trakkt only accepts the answer from the origin it served the page on. The proxy must pass the original `Host` header and set `X-Forwarded-Proto`.
+
 ## Scope Errors
 
 ### Error code -32001: Token lacks required scope
