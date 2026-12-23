@@ -4,12 +4,14 @@
 //! router: the RFC 9728 challenge and resource metadata, the RFC 9207 `iss`
 //! parameter, and dynamic client registration.
 mod common;
+pub mod server_pages;
 
 use axum::{
     body::{Body, to_bytes},
     http::{Request, Response, StatusCode, header},
 };
 use serde_json::{Value, json};
+use server_pages::{WithFrontend, hidden, with_frontend};
 use tower::ServiceExt;
 use trakkt_core::test_helpers::{seed_user, seed_workspace};
 use trakkt_server::{build_router, state::AppState};
@@ -21,7 +23,7 @@ const HOST: &str = "trakkt.example.test";
 const ISSUER: &str = "https://trakkt.example.test";
 const CALLBACK: &str = "https://client.example.test/callback";
 
-async fn fixture() -> AppState {
+async fn fixture() -> WithFrontend {
     let state = common::test_state().await;
     seed_user(&state.db, USER, "oauth@example.test")
         .await
@@ -29,7 +31,7 @@ async fn fixture() -> AppState {
     seed_workspace(&state.db, WORKSPACE, USER)
         .await
         .expect("seed workspace");
-    state
+    with_frontend(state)
 }
 
 /// A request as the reverse proxy forwards it.
@@ -133,6 +135,48 @@ fn values<'a>(pairs: &'a [(String, String)], name: &str) -> Vec<&'a str> {
         .collect()
 }
 
+/// Allow the request on the approval page served by `host`, returning the
+/// address the browser is then sent to.
+async fn approve(state: &AppState, page: Response<Body>, host: &str) -> String {
+    assert_eq!(page.status(), StatusCode::OK);
+    let own_cookie = page.headers()[header::SET_COOKIE]
+        .to_str()
+        .expect("the page's cookie")
+        .split(';')
+        .next()
+        .expect("a cookie pair")
+        .to_owned();
+    let body = to_bytes(page.into_body(), usize::MAX)
+        .await
+        .expect("read the page");
+    let body = String::from_utf8(body.to_vec()).expect("a UTF-8 page");
+    let form = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("transaction", &hidden(&body, "transaction"))
+        .append_pair("csrf", &hidden(&body, "csrf"))
+        .append_pair("decision", "allow")
+        .finish();
+
+    let response = send(
+        state,
+        Request::post("/api/v1/oauth/authorize")
+            .header("host", host)
+            .header("x-forwarded-proto", "https")
+            .header("origin", format!("https://{host}"))
+            .header("cookie", format!("{}; {own_cookie}", session_cookie(state)))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(form))
+            .expect("decision request"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    response.headers()[header::REFRESH]
+        .to_str()
+        .expect("Refresh header")
+        .strip_prefix("0; url=")
+        .expect("a Refresh to the client")
+        .to_owned()
+}
+
 async fn authorize_signed_in(state: &AppState, path: &str) -> String {
     let response = send(
         state,
@@ -142,7 +186,7 @@ async fn authorize_signed_in(state: &AppState, path: &str) -> String {
             .expect("authorize request"),
     )
     .await;
-    location(&response)
+    approve(state, response, HOST).await
 }
 
 /// Start signed out, returning the pending-state token handed to the login page.
@@ -161,6 +205,18 @@ async fn authorize_signed_out(state: &AppState, path: &str) -> String {
         "the redirect to Trakkt's own login page is not an authorization response"
     );
     values(&pairs, "oauth_continue")[0].to_owned()
+}
+
+/// The page that asks the user to start the sign-in again, leading nowhere.
+async fn assert_start_again(response: Response<Body>) {
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(!response.headers().contains_key(header::LOCATION));
+    assert!(!response.headers().contains_key(header::REFRESH));
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read the page");
+    let body = String::from_utf8(body.to_vec()).expect("a UTF-8 page");
+    assert!(body.contains("Start the sign-in again"), "{body}");
 }
 
 #[tokio::test]
@@ -333,7 +389,7 @@ async fn continued_authorization_carries_the_issuer_the_client_started_with() {
             .expect("continue request"),
     )
     .await;
-    let redirect = location(&response);
+    let redirect = approve(&state, response, "app.example.test").await;
     assert!(
         redirect.starts_with(&format!("{registered}&code=")),
         "{redirect}"
@@ -342,7 +398,7 @@ async fn continued_authorization_carries_the_issuer_the_client_started_with() {
     assert_eq!(values(&pairs, "iss"), [ISSUER]);
     assert_eq!(values(&pairs, "state"), ["s+t&u"]);
 
-    // The state is single-use; the replay goes to Trakkt's own page.
+    // The state is single-use; the replay is asked to start again.
     let replay = send(
         &state,
         proxied(
@@ -354,10 +410,7 @@ async fn continued_authorization_carries_the_issuer_the_client_started_with() {
         .expect("replay request"),
     )
     .await;
-    assert_eq!(
-        location(&replay),
-        format!("{}/oauth-complete", state.config.frontend_url)
-    );
+    assert_start_again(replay).await;
 }
 
 #[tokio::test]
@@ -431,7 +484,8 @@ async fn challenge_resource_issuer_and_iss_agree_across_one_sign_in() {
             .expect("continue request"),
     )
     .await;
-    assert_eq!(values(&params(&location(&response)), "iss"), [issuer]);
+    let redirect = approve(&state, response, "app.example.test").await;
+    assert_eq!(values(&params(&redirect), "iss"), [issuer]);
 }
 
 /// A sign-in left pending by the previous release recorded no issuer. It must
@@ -460,13 +514,5 @@ async fn pending_sign_in_without_an_issuer_asks_the_user_to_start_again() {
         .expect("continue request"),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert!(!response.headers().contains_key(header::LOCATION));
-    let body = json_body(response).await;
-    assert!(
-        body["error_description"]
-            .as_str()
-            .is_some_and(|message| message.contains("Start the sign-in again")),
-        "{body}"
-    );
+    assert_start_again(response).await;
 }

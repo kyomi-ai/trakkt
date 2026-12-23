@@ -89,6 +89,10 @@ pub async fn test_state() -> AppState {
 pub fn access_token(state: &AppState, user_id: &str, workspace_id: &str) -> String {
     let mut extra: HashMap<String, serde_json::Value> = HashMap::new();
     extra.insert("user_id".into(), serde_json::json!(user_id));
+    extra.insert(
+        "email".into(),
+        serde_json::json!(format!("{user_id}@example.test")),
+    );
     extra.insert("workspace_id".into(), serde_json::json!(workspace_id));
 
     trakkt_auth::jwt::create_access_token_str(

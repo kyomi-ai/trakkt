@@ -25,6 +25,11 @@ mod wasm_test_support;
 
 pub use app::App;
 
+/// The theme bootstrap `index.html` inlines, for pages the server renders
+/// without the application bundle.
+#[cfg(feature = "ssr")]
+pub const THEME_INIT_SCRIPT: &str = include_str!("../theme-init.js");
+
 /// Register all server functions with the Leptos runtime.
 ///
 /// Must be called once at server startup before building the Axum router.

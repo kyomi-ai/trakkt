@@ -8,6 +8,7 @@
     "test:headed": "npx playwright test --headed",
     "test:debug": "npx playwright test --debug",
     "test:auth": "npx playwright test tests/auth/",
+    "test:login": "npx playwright test --config playwright.login.config.ts",
     "test:settings": "npx playwright test tests/settings/",
     "test:team": "npx playwright test tests/team/",
     "test:mcp": "npx playwright test tests/mcp/",

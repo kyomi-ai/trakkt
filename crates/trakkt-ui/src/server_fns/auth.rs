@@ -71,7 +71,7 @@ pub enum SignupResult {
     /// SaaS flow: verification email sent, user must click link.
     VerificationRequired { message: String },
     /// Self-hosted SMTP-less flow: account created directly, cookies set.
-    AccountCreated { redirect: String },
+    AccountCreated,
     /// Error during signup.
     Error { message: String },
     /// Rate limited.
@@ -226,9 +226,7 @@ pub async fn signup_start(
     match result {
         SignupStartServiceResult::AccountCreated(sess) => {
             set_session_cookies(&sess);
-            Ok(SignupResult::AccountCreated {
-                redirect: "/".to_string(),
-            })
+            Ok(SignupResult::AccountCreated)
         }
         SignupStartServiceResult::VerificationRequired => Ok(SignupResult::VerificationRequired {
             message: success_message.to_string(),

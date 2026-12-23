@@ -32,6 +32,14 @@
 //! `cascade_delete_sync.rs` is here — so nothing has to be rearranged to make
 //! the pair reachable from one test body.
 
+pub mod common;
+#[path = "postgres_dialect/web_session.rs"]
+mod web_session;
+#[path = "postgres_dialect/mcp_sign_in.rs"]
+mod mcp_sign_in;
+pub mod server_pages;
+mod sign_in_support;
+
 use std::collections::{BTreeSet, HashMap};
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};

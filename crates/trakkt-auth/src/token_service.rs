@@ -182,6 +182,23 @@ pub async fn verify_refresh_token(
     Ok(RefreshTokenVerifyResult::Valid(user_data))
 }
 
+/// Whether the token belongs to a family that was issued to an OAuth client.
+///
+/// Judged by family and not by the one row, because rotation carries a grant's
+/// family forward. Reads only, and counts revoked and expired rows too: what a
+/// family is does not change when a member stops being usable.
+pub async fn is_oauth_client_token(pool: &DbPool, raw_token: &str) -> trakkt_core::Result<bool> {
+    let count = trakkt_core::db_fetch_scalar!(
+        pool,
+        i64,
+        "SELECT COUNT(*) FROM refresh_tokens \
+         WHERE oauth_client_id IS NOT NULL AND family_id IN \
+               (SELECT family_id FROM refresh_tokens WHERE token_hash = $1)",
+        &hash_refresh_token(raw_token)
+    )?;
+    Ok(count > 0)
+}
+
 /// Persist successful MCP refresh activity without rotating the raw token.
 ///
 /// Only a still-active, unexpired grant can renew. Replaced grants retain their

@@ -56,6 +56,21 @@ MCP clients that support OAuth 2.0 can authenticate via the standard authorizati
 
 JWT-authenticated users have full access (equivalent to all scopes).
 
+### Approving an App
+
+The first time an app signs in, and every time it signs in again, your browser shows a Trakkt approval page before the app gets access. Sign in to Trakkt first if you are asked to. The page shows:
+
+- the name the app registered for itself (Trakkt does not verify it)
+- the address you will be sent to afterwards
+- your account and the workspace being connected
+- what the app will be able to do
+
+Press **Allow** to connect the app, or **Cancel** to refuse. Cancel returns the standard `access_denied` error to the app. Allow it only if you started the sign-in yourself and you trust the address shown.
+
+A connected app acts as you in that workspace. If you switch to another workspace later, its access follows you there. It stays connected until you revoke it under **Settings > Security**, or until it goes unused for seven days; refreshing an existing sign-in does not ask again.
+
+The page is valid for five minutes and can be answered once. If it has expired, start the sign-in again from your app.
+
 ### OAuth Endpoints
 
 | Endpoint | Purpose |

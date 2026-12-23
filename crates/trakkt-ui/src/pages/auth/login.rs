@@ -50,6 +50,60 @@ enum LoginView {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Where to go once signed in
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The destination named by the login page's query string.
+///
+/// `oauth_continue` (set by /api/v1/oauth/authorize when an MCP client starts a
+/// sign-in) takes precedence over `redirect` (set by the server auth guard).
+/// A `redirect` back to this page would leave the signed-in user on it, so it
+/// counts as no redirect.
+///
+/// Splicing `oauth_continue` into the URL is safe because the server generates
+/// it with `redis_ops::generate_token()` (base64url alphabet).
+#[cfg(any(target_arch = "wasm32", test))]
+fn post_login_destination(oauth_continue: Option<String>, redirect: Option<String>) -> String {
+    if let Some(state) = oauth_continue.filter(|s| !s.is_empty()) {
+        return format!("/api/v1/oauth/authorize/continue?state={state}");
+    }
+    redirect
+        .filter(|r| r.starts_with('/') && !is_login_page(r))
+        .unwrap_or_else(|| "/".to_string())
+}
+
+/// Whether `path` is one of the routes [`LoginPage`] serves.
+#[cfg(any(target_arch = "wasm32", test))]
+fn is_login_page(path: &str) -> bool {
+    let route = path.split(['?', '#']).next().unwrap_or(path);
+    matches!(route.trim_end_matches('/'), "/login" | "/signup")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_redirect_to_the_login_page_goes_home() {
+        for redirect in ["/login", "/login/", "/login?redirect=/login", "/signup", "/signup#x"] {
+            assert_eq!(post_login_destination(None, Some(redirect.into())), "/", "{redirect}");
+        }
+    }
+
+    #[test]
+    fn the_destination_follows_the_query() {
+        let to = |oauth: Option<&str>, redirect: Option<&str>| {
+            post_login_destination(oauth.map(str::to_owned), redirect.map(str::to_owned))
+        };
+        assert_eq!(to(Some("abc"), Some("/x")), "/api/v1/oauth/authorize/continue?state=abc");
+        assert_eq!(to(Some(""), Some("/settings?tab=1")), "/settings?tab=1");
+        assert_eq!(to(None, Some("/loginhelp")), "/loginhelp");
+        assert_eq!(to(None, Some("https://elsewhere.test")), "/");
+        assert_eq!(to(None, None), "/");
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Main component
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -101,72 +155,67 @@ pub fn LoginPage(
     let auth_version = expect_context::<RwSignal<u64>>();
 
     // ── Read post-login destination from query params ─────────────────
-    // `oauth_continue` (set by /api/v1/oauth/authorize when an MCP client
-    // initiates OAuth) takes precedence over `redirect` (set by the server
-    // auth guard). When present, we send the user to the OAuth continue
-    // endpoint after sign-in so the MCP client gets its callback.
-    //
-    // Splicing `oauth_continue` directly into the URL is safe because the
-    // server generates it via `redis_ops::generate_token()` (base64url
-    // alphabet — `A-Z a-z 0-9 - _`), none of which require percent-encoding.
     #[cfg(target_arch = "wasm32")]
     let redirect_url = {
         let query = use_query_map();
         move || -> String {
-            query.with(|q| {
-                if let Some(oc) = q.get("oauth_continue").filter(|s| !s.is_empty()) {
-                    return format!("/api/v1/oauth/authorize/continue?state={oc}");
-                }
-                q.get("redirect")
-                    .filter(|r| !r.is_empty() && r.starts_with('/'))
-                    .unwrap_or_else(|| "/".to_string())
-            })
+            query.with(|q| post_login_destination(q.get("oauth_continue"), q.get("redirect")))
         }
     };
 
-    // ── Already authenticated? Redirect away from login page ──────────
-    // For OAuth flows (oauth_continue param present), the redirect target is
-    // /api/v1/oauth/authorize/continue which consumes a one-time Redis state
-    // via GETDEL. Only one request may hit that endpoint. To prevent a race
-    // between this auto-redirect and the login form's success handler, we
-    // gate the form behind `oauth_checking`: true while the auth check is
-    // in-flight, false once we know the user must log in. If they're already
-    // authenticated, we redirect immediately and the form never appears.
+    // ── Leaving for the post-sign-in destination ──────────────────────
+    // Two things call `leave` after one sign-in: the handler that signed in,
+    // and the effect below once the refreshed user context arrives. Only the
+    // first call navigates, because /authorize/continue answers one request
+    // only.
     #[cfg(target_arch = "wasm32")]
-    let _oauth_checking = {
-        let query = use_query_map();
-        let has_oauth = query.with_untracked(|q| {
-            q.get("oauth_continue").filter(|s| !s.is_empty()).is_some()
-        });
-        let (checking, set_checking) = signal(has_oauth);
-
-        let redirect_for_check = redirect_url;
-        let nav_for_check = navigate;
-        let user_ctx = leptos::prelude::expect_context::<leptos::prelude::LocalResource<Result<crate::server_fns::context::UserContext, leptos::prelude::ServerFnError>>>();
-        Effect::new(move || {
-            match user_ctx.get() {
-                Some(Ok(_)) => {
-                    let dest = redirect_for_check();
-                    if dest.starts_with("/api/") {
-                        if let Some(window) = web_sys::window() {
-                            let _ = window.location().set_href(&dest);
-                        }
-                    } else {
-                        nav_for_check.get_value()(&dest, Default::default());
-                    }
-                }
-                Some(Err(_)) => {
-                    set_checking.set(false);
-                }
-                None => {}
+    let departed = StoredValue::new(false);
+    #[cfg(target_arch = "wasm32")]
+    let leave = move || {
+        if departed.get_value() {
+            return;
+        }
+        departed.set_value(true);
+        let dest = redirect_url();
+        if dest.starts_with("/api/") {
+            if let Some(window) = web_sys::window() {
+                let _ = window.location().set_href(&dest);
             }
-        });
-
-        checking
+        } else {
+            navigate.get_value()(&dest, Default::default());
+        }
     };
 
-    #[cfg(not(target_arch = "wasm32"))]
-    let _oauth_checking = signal(false).0;
+    // ── Restored by Back ──────────────────────────────────────────────
+    // The browser can bring this page back exactly as it was left, with a
+    // button still loading and `departed` set. Put it back to ready.
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        let restored = window_event_listener_untyped("pageshow", move |event| {
+            if event
+                .dyn_ref::<web_sys::PageTransitionEvent>()
+                .is_some_and(web_sys::PageTransitionEvent::persisted)
+            {
+                departed.set_value(false);
+                set_loading.set(false);
+                set_passkey_loading.set(false);
+                set_google_loading.set(false);
+            }
+        });
+        on_cleanup(move || restored.remove());
+    }
+
+    // ── Already authenticated? Redirect away from login page ──────────
+    #[cfg(target_arch = "wasm32")]
+    {
+        let user_ctx = leptos::prelude::expect_context::<leptos::prelude::LocalResource<Result<crate::server_fns::context::UserContext, leptos::prelude::ServerFnError>>>();
+        Effect::new(move || {
+            if let Some(Ok(_)) = user_ctx.get() {
+                leave();
+            }
+        });
+    }
 
     // ── Auth config resource ────────────────────────────────────────────
     let auth_config = Resource::new(|| (), |_| get_auth_config());
@@ -326,14 +375,7 @@ pub fn LoginPage(
                     #[cfg(target_arch = "wasm32")]
                     {
                         auth_version.update(|v| *v += 1);
-                        let dest = redirect_url();
-                        if dest.starts_with("/api/") {
-                            if let Some(window) = web_sys::window() {
-                                let _ = window.location().set_href(&dest);
-                            }
-                        } else {
-                            navigate.get_value()(&dest, Default::default());
-                        }
+                        leave();
                     }
                 }
                 Ok(LoginResult::VerificationRequired { email }) => {
@@ -388,14 +430,7 @@ pub fn LoginPage(
                         #[cfg(target_arch = "wasm32")]
                         {
                             auth_version.update(|v| *v += 1);
-                            let dest = redirect_url();
-                            if dest.starts_with("/api/") {
-                                if let Some(window) = web_sys::window() {
-                                    let _ = window.location().set_href(&dest);
-                                }
-                            } else {
-                                navigate.get_value()(&dest, Default::default());
-                            }
+                            leave();
                         }
                     }
                     Ok(LoginResult::TwoFactorRequired { email: user_email }) => {
@@ -476,13 +511,12 @@ pub fn LoginPage(
                 let result = signup_start(current_email.clone(), name_opt, password_opt).await;
 
                 match result {
-                    Ok(SignupResult::AccountCreated { redirect }) => {
+                    Ok(SignupResult::AccountCreated) => {
                         #[cfg(target_arch = "wasm32")]
                         {
                             auth_version.update(|v| *v += 1);
-                            navigate.get_value()(&redirect, Default::default());
+                            leave();
                         }
-                        let _ = &redirect; // Suppress unused warning on SSR
                     }
                     Ok(SignupResult::VerificationRequired { message }) => {
                         set_success_msg.set(Some(message));
