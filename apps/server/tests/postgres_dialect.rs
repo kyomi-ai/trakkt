@@ -4153,6 +4153,283 @@ dual_backend_test! {
     }
 }
 
+// TRA-10095: the shared expiry comparisons must read text timestamps
+// chronologically. SQLite stores them as TEXT, and a chrono-bound value
+// ("2026-12-04T22:48:09.581119+00:00" — observed) sorts after
+// `datetime('now')` ("2026-12-04 23:48:09") on the separator alone,
+// because 'T' > ' '. A lexicographic compare therefore lets every same-day
+// expiry pass; these bodies assert the chronological comparison did not.
+dual_backend_test! {
+    /// Shared token expiry is decided chronologically on both dialects, in
+    /// both timestamp storage formats, without changing grace, theft or
+    /// session-list behaviour.
+    async fn shared_token_expiry_is_chronological_on_both_dialects(db) {
+        use chrono::{DateTime, Duration, Timelike, Utc};
+        use trakkt_auth::token_service::{self, DeviceInfo, RefreshTokenVerifyResult};
+
+        seed_user(db, USER, "expiry-dialect@example.test")
+            .await
+            .expect("seed the token expiry test user");
+        let device = DeviceInfo {
+            user_agent: None, ip_address: None, country_code: None, oauth_client_id: None,
+        };
+        // Whole seconds: the stored value is read back with exact equality
+        // below, so the seed is normalized the same way the MCP renewal test
+        // above normalizes it.
+        let now = Utc::now().with_nanosecond(0).expect("normalize seed precision for both databases");
+
+        // --- verify_refresh_token, chrono-bound storage (the primary defect)
+        let chrono_past = token_service::store_refresh_token(
+            db, USER, &token_service::hash_refresh_token("chrono-past"),
+            now - Duration::hours(1), &device, "chrono-past-family",
+        ).await.expect("store a grant that expired an hour ago");
+        let chrono_second_past = token_service::store_refresh_token(
+            db, USER, &token_service::hash_refresh_token("chrono-second-past"),
+            now - Duration::seconds(1), &device, "chrono-second-past-family",
+        ).await.expect("store a grant that expired one second ago");
+
+        // The regression premise, observed rather than assumed: sqlx binds a
+        // chrono DateTime<Utc> as RFC3339 TEXT whose 'T' separator is what
+        // makes a lexicographic compare wrong. If a sqlx update ever changes
+        // this encoding, this assertion says so instead of the suite going
+        // quietly vacuous. Postgres stores timestamptz, so there is no text
+        // to inspect there.
+        if !db.is_postgres() {
+            let raw: String = db_fetch_scalar!(
+                db, String,
+                "SELECT expires_at FROM refresh_tokens WHERE token_id = $1",
+                &chrono_past
+            ).expect("read the raw stored expiry text");
+            assert!(
+                raw.contains('T'),
+                "the chrono-bound expiry must still be stored RFC3339-style on \
+                 SQLite or this test no longer exercises the separator defect: {raw}"
+            );
+        }
+
+        assert!(
+            matches!(
+                token_service::verify_refresh_token(db, "chrono-past").await
+                    .expect("verify the same-day expired grant"),
+                RefreshTokenVerifyResult::Invalid
+            ),
+            "a grant that expired an hour ago must not verify"
+        );
+        assert!(
+            matches!(
+                token_service::verify_refresh_token(db, "chrono-second-past").await
+                    .expect("verify the one-second-expired grant"),
+                RefreshTokenVerifyResult::Invalid
+            ),
+            "a grant that expired one second ago must not verify"
+        );
+        // Rejection leaves the row untouched: no rotation, no revival, and the
+        // stored deadline is still what was stored.
+        let replaced: Option<DateTime<Utc>> = db_fetch_scalar!(
+            db, Option<DateTime<Utc>>,
+            "SELECT replaced_at FROM refresh_tokens WHERE token_id = $1",
+            &chrono_past
+        ).expect("read replaced_at after the rejected verify");
+        assert!(replaced.is_none(), "a rejected verify must not replace or rotate the grant");
+        let stored: DateTime<Utc> = db_fetch_scalar!(
+            db, DateTime<Utc>,
+            "SELECT expires_at FROM refresh_tokens WHERE token_id = $1",
+            &chrono_past
+        ).expect("read expires_at after the rejected verify");
+        assert_eq!(
+            stored, now - Duration::hours(1),
+            "a rejected verify must not touch the stored expiry"
+        );
+        let second_past_stored: DateTime<Utc> = db_fetch_scalar!(
+            db, DateTime<Utc>,
+            "SELECT expires_at FROM refresh_tokens WHERE token_id = $1",
+            &chrono_second_past
+        ).expect("read the one-second-past expiry after the rejected verify");
+        assert_eq!(
+            second_past_stored, now - Duration::seconds(1),
+            "the one-second-past rejection must also leave the stored expiry untouched"
+        );
+
+        // Same-day future expiry verifies, with the user data intact.
+        let chrono_future = token_service::store_refresh_token(
+            db, USER, &token_service::hash_refresh_token("chrono-future"),
+            now + Duration::hours(1), &device, "chrono-future-family",
+        ).await.expect("store a grant that expires an hour from now");
+        match token_service::verify_refresh_token(db, "chrono-future").await
+            .expect("verify the same-day unexpired grant")
+        {
+            RefreshTokenVerifyResult::Valid(data) => {
+                assert_eq!(data.user_id, USER, "the verified user data must carry the owner");
+                assert_eq!(data.email, "expiry-dialect@example.test", "the verified user data must carry the email");
+                assert_eq!(data.token_id, chrono_future, "the verified user data must carry the stored token");
+                assert_eq!(data.family_id, "chrono-future-family", "the verified user data must carry the family");
+                assert_eq!(data.roles, vec!["user".to_string()], "a user without stored roles falls back to the default role");
+            }
+            _ => panic!("a grant that expires an hour from now must verify as Valid"),
+        }
+        let last_used: Option<DateTime<Utc>> = db_fetch_scalar!(
+            db, Option<DateTime<Utc>>,
+            "SELECT last_used FROM refresh_tokens WHERE token_id = $1",
+            &chrono_future
+        ).expect("read last_used after the accepted verify");
+        assert!(last_used.is_some(), "an accepted verify must stamp last_used");
+
+        // --- verify_refresh_token, SQL-created storage: the same comparison
+        // must read the database's own timestamp format chronologically too.
+        let (past_expr, future_expr) = if db.is_postgres() {
+            ("NOW() - INTERVAL '1 hour'", "NOW() + INTERVAL '1 hour'")
+        } else {
+            ("datetime('now', '-1 hour')", "datetime('now', '+1 hour')")
+        };
+        for (raw_token, past) in [("sql-created-past", true), ("sql-created-future", false)] {
+            db_execute!(
+                db,
+                &format!(
+                    "INSERT INTO refresh_tokens \
+                     (token_id, user_id, token_hash, expires_at, family_id) \
+                     VALUES ($1, $2, $3, {expr}, $4)",
+                    expr = if past { past_expr } else { future_expr }
+                ),
+                raw_token, USER, &token_service::hash_refresh_token(raw_token),
+                &format!("{raw_token}-family")
+            ).expect("insert a grant whose expiry the database itself rendered");
+            let before: DateTime<Utc> = db_fetch_scalar!(
+                db, DateTime<Utc>,
+                "SELECT expires_at FROM refresh_tokens WHERE token_id = $1",
+                &raw_token
+            ).expect("read the SQL-created expiry");
+            let result = token_service::verify_refresh_token(db, raw_token).await
+                .expect("verify the SQL-created grant");
+            if past {
+                assert!(
+                    matches!(result, RefreshTokenVerifyResult::Invalid),
+                    "a grant the database itself aged past must not verify"
+                );
+                let after: DateTime<Utc> = db_fetch_scalar!(
+                    db, DateTime<Utc>,
+                    "SELECT expires_at FROM refresh_tokens WHERE token_id = $1",
+                    &raw_token
+                ).expect("read the SQL-created expiry after the rejected verify");
+                assert_eq!(after, before, "a rejected verify must not touch the SQL-created expiry");
+            } else {
+                assert!(
+                    matches!(result, RefreshTokenVerifyResult::Valid(_)),
+                    "a grant the database itself aged into the future must verify"
+                );
+            }
+        }
+
+        // --- grace and theft are unchanged by the new comparison: a replaced
+        // grant still verifies inside the window and reuses past it.
+        let grace_grant = token_service::store_refresh_token(
+            db, USER, &token_service::hash_refresh_token("grace-grant"),
+            now + Duration::hours(1), &device, "grace-family",
+        ).await.expect("store the grant that will be replaced");
+        let successor = token_service::store_refresh_token(
+            db, USER, &token_service::hash_refresh_token("grace-successor"),
+            now + Duration::hours(1), &device, "grace-family",
+        ).await.expect("store the replacement grant");
+        db_execute!(
+            db,
+            "UPDATE refresh_tokens SET replaced_at = $2 WHERE token_id = $1",
+            &grace_grant, &now
+        ).expect("mark the grant replaced within grace");
+        assert!(
+            matches!(
+                token_service::verify_refresh_token(db, "grace-grant").await
+                    .expect("verify the replaced grant inside grace"),
+                RefreshTokenVerifyResult::GracePeriod(_)
+            ),
+            "a replaced grant used within the grace period must still verify"
+        );
+        let past_grace = now - Duration::seconds(
+            trakkt_core::constants::get().jwt.refresh_token_grace_period_seconds + 1,
+        );
+        db_execute!(
+            db,
+            "UPDATE refresh_tokens SET replaced_at = $2 WHERE token_id = $1",
+            &grace_grant, &past_grace
+        ).expect("age the replacement beyond the grace period");
+        assert!(
+            matches!(
+                token_service::verify_refresh_token(db, "grace-grant").await
+                    .expect("verify the replaced grant after grace"),
+                RefreshTokenVerifyResult::TheftDetected { .. }
+            ),
+            "reuse after the grace period must be reported as theft"
+        );
+        let successor_active: bool = db_fetch_scalar!(
+            db, bool,
+            "SELECT is_active FROM refresh_tokens WHERE token_id = $1",
+            &successor
+        ).expect("read the successor grant after theft detection");
+        assert!(!successor_active, "theft detection must revoke the whole family");
+
+        // --- get_user_sessions: a same-day expired grant must not be listed.
+        // A separate user keeps the expectation independent of the grants the
+        // comparison checks above leave behind.
+        let sessions_user = "usr_dialect_sessions";
+        seed_user(db, sessions_user, "sessions-dialect@example.test")
+            .await
+            .expect("seed the session-list user");
+        let expired_session = token_service::store_refresh_token(
+            db, sessions_user, &token_service::hash_refresh_token("expired-session"),
+            now - Duration::minutes(5), &device, "expired-session-family",
+        ).await.expect("store the expired session grant");
+        let live_session = token_service::store_refresh_token(
+            db, sessions_user, &token_service::hash_refresh_token("live-session"),
+            now + Duration::hours(1), &device, "live-session-family",
+        ).await.expect("store the live session grant");
+        let sessions = token_service::get_user_sessions(db, sessions_user).await
+            .expect("list the sessions");
+        let listed: Vec<&str> = sessions.iter().map(|s| s.token_id.as_str()).collect();
+        assert!(
+            !listed.contains(&expired_session.as_str()),
+            "a same-day expired grant must not appear in the session list"
+        );
+        assert!(
+            listed.contains(&live_session.as_str()),
+            "an unexpired grant must appear in the session list"
+        );
+
+        // --- verify_verification_token reads the same text format: the token
+        // row is created through the real service (bcrypt hash, chrono-bound
+        // expiry); only the expiry is aged, with the database's own timestamp.
+        let raw_expired = token_service::create_verification_token(
+            db, "aged-verify@example.test", "email_verification",
+        ).await.expect("create a verification token to age");
+        db_execute!(
+            db,
+            &format!(
+                "UPDATE verification_tokens SET expires_at = {past_expr} WHERE email = $1"
+            ),
+            "aged-verify@example.test"
+        ).expect("age the verification token to a same-day past expiry");
+        assert_eq!(
+            token_service::verify_verification_token(db, &raw_expired, "email_verification").await
+                .expect("verify the expired verification token"),
+            None,
+            "an expired verification token must not verify"
+        );
+        let used: bool = db_fetch_scalar!(
+            db, bool,
+            "SELECT used FROM verification_tokens WHERE email = $1",
+            "aged-verify@example.test"
+        ).expect("read the aged token's used flag");
+        assert!(!used, "a rejected verification must not consume the token");
+
+        let raw_live = token_service::create_verification_token(
+            db, "live-verify@example.test", "email_verification",
+        ).await.expect("create an unexpired verification token");
+        assert_eq!(
+            token_service::verify_verification_token(db, &raw_live, "email_verification").await
+                .expect("verify the unexpired verification token"),
+            Some("live-verify@example.test".to_string()),
+            "an unexpired verification token must verify and return its email"
+        );
+    }
+}
+
 // ─── Issue list ordering (TRA-10113) ─────────────────────────────────────────
 
 /// One fixture issue for the list-ordering tests: every column any sort looks
