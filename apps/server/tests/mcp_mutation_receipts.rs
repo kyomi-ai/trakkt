@@ -41,7 +41,7 @@ async fn fixture() -> AppState {
 
 async fn rpc(state: &AppState, name: &str, arguments: Value) -> Value {
     let response = Router::new()
-        .nest("/mcp", routes::mcp::routes())
+        .nest("/mcp", routes::mcp::routes(state))
         .with_state(state.clone())
         .oneshot(
             Request::builder()

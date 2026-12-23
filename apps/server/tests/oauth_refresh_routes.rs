@@ -130,7 +130,7 @@ async fn successful_refresh_slides_same_token_and_preserves_access_context() {
             .body(Body::empty())
             .expect("build authenticated MCP request");
         let response = Router::new()
-            .nest("/mcp", routes::mcp::routes())
+            .nest("/mcp", routes::mcp::routes(&state))
             .with_state(state.clone())
             .oneshot(request)
             .await

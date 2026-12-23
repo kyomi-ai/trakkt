@@ -105,28 +105,22 @@ impl JsonRpcResponse {
 ///
 /// MCP clients (and directories like Glama) use this header to discover OAuth
 /// endpoints and distinguish "online, requires auth" from "broken/offline".
-/// The `resource_metadata` parameter points to the RFC 9728 protected resource
-/// metadata endpoint, which in turn references the authorization server.
-async fn mcp_www_authenticate_layer(request: Request, next: Next) -> Response {
+/// The `resource_metadata` parameter points to the RFC 9728 metadata document
+/// for the `/mcp` resource itself, which in turn references the authorization
+/// server.
+async fn mcp_www_authenticate_layer(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
     // Capture the request's host/scheme before passing ownership to `next`.
-    let base_url = {
-        let headers = request.headers();
-        let scheme = headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("https");
-        let host = headers
-            .get("host")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("app.trakkt.dev");
-        format!("{scheme}://{host}")
-    };
+    let base_url = super::oauth::public_base_url(request.headers(), &state.config);
 
     let mut response = next.run(request).await;
 
     if response.status() == StatusCode::UNAUTHORIZED {
         let www_auth = format!(
-            r#"Bearer realm="OAuth", resource_metadata="{base_url}/.well-known/oauth-protected-resource", error="invalid_token", error_description="Missing or invalid access token""#
+            r#"Bearer realm="OAuth", resource_metadata="{base_url}/.well-known/oauth-protected-resource/mcp", error="invalid_token", error_description="Missing or invalid access token""#
         );
         if let Ok(val) = www_auth.parse() {
             response.headers_mut().insert("www-authenticate", val);
@@ -140,12 +134,15 @@ async fn mcp_www_authenticate_layer(request: Request, next: Next) -> Response {
 // Routes
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub fn routes() -> Router<AppState> {
+pub fn routes(state: &AppState) -> Router<AppState> {
     Router::new()
         .route("/", post(handle_post))
         .route("/", get(handle_sse))
         .route("/", delete(handle_delete))
-        .layer(middleware::from_fn(mcp_www_authenticate_layer))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            mcp_www_authenticate_layer,
+        ))
         .route(
             "/.well-known/openid-configuration",
             get(super::oauth::mcp_openid_configuration),

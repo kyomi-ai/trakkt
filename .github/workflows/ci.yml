@@ -284,9 +284,10 @@ jobs:
         run: cargo update --workspace
 
       # The next three steps mirror the clippy job's asset prep. No workspace
-      # test currently requires them: `ServeDir::new(dist_dir())` is only wired
-      # up in `build_router()`, which runs from apps/server/src/main.rs and never
-      # from a test, and nothing in the workspace include_str!s style/output.css.
+      # test currently requires them: the tests that call `build_router()` either
+      # point `dist_dir` at a directory of their own or request only routes that
+      # read nothing from it, and nothing in the workspace include_str!s
+      # style/output.css.
       # They are kept on purpose, not by accident — they cost a few seconds, they
       # keep this job's setup a faithful mirror of clippy's (which does need
       # them), and they mean nothing here has to change the day a test does touch
