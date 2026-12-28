@@ -420,7 +420,7 @@ This invitation will expire in 7 days.
             <a href="{escaped_link}" class="button">Create New Passkey</a>
         </div>
 
-        <p style="color: #e74c3c !important; font-size: 14px;"><strong>This link expires in 15 minutes and can only be used once.</strong></p>
+        <p class="warning" style="color: #e74c3c; font-size: 14px;"><strong>This link expires in 15 minutes and can only be used once.</strong></p>
 
         <p>If you didn't request this, please ignore this email. Your account is secure—no changes have been made.</p>
 
@@ -493,7 +493,7 @@ You're receiving this email because you requested account recovery for Trakkt.
             <a href="{escaped_link}" class="button">Recover Account</a>
         </div>
 
-        <p style="color: #e74c3c !important; font-size: 14px;"><strong>This link expires in 15 minutes and can only be used once.</strong></p>
+        <p class="warning" style="color: #e74c3c; font-size: 14px;"><strong>This link expires in 15 minutes and can only be used once.</strong></p>
 
         <p>If you didn't request this, please ignore this email. Your account is secure—no changes have been made.</p>
 
@@ -566,7 +566,7 @@ You're receiving this email because you requested account recovery for Trakkt.
             <a href="{escaped_link}" class="button">Verify Email Address</a>
         </div>
 
-        <p style="color: #e74c3c !important; font-size: 14px;"><strong>This link expires in 24 hours.</strong></p>
+        <p class="warning" style="color: #e74c3c; font-size: 14px;"><strong>This link expires in 24 hours.</strong></p>
 
         <p>If you didn't create a Trakkt account, please ignore this email.</p>
 
@@ -820,6 +820,7 @@ fn email_template(frontend_url: &str, body_html: &str, footer_html: &str) -> Str
             body {{ background-color: #12100F !important; color: #F5F3EF !important; }}
             h1, h2, h3 {{ color: #F5F3EF !important; }}
             p {{ color: #A8A29E !important; }}
+            .warning {{ color: #e74c3c !important; }}
             .header {{ border-bottom-color: #2E2925 !important; }}
             .brand-name {{ color: #F5F3EF !important; }}
             .highlight {{ background-color: #2C241E !important; }}
@@ -1141,12 +1142,16 @@ mod tests {
     #[tokio::test]
     async fn expiry_warnings_stay_red_in_dark_mode() {
         // The dark-mode rule colours every `p` with `!important`, which beats an
-        // inline colour unless that colour is `!important` too.
-        let red = every_email()
+        // inline colour, so the warnings need their own dark-mode rule.
+        let warned: Vec<String> = every_email()
             .await
             .iter()
-            .filter(|raw| html_of(raw).contains("color: #e74c3c !important;"))
-            .count();
-        assert_eq!(red, 3, "passkey recovery, account recovery and verification");
+            .map(|raw| html_of(raw))
+            .filter(|html| html.contains(r#"<p class="warning""#))
+            .collect();
+        assert_eq!(warned.len(), 3, "passkey recovery, account recovery and verification");
+        for html in warned {
+            assert!(html.contains(".warning { color: #e74c3c !important; }"));
+        }
     }
 }

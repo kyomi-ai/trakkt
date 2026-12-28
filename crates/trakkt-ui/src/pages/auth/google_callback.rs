@@ -216,7 +216,7 @@ pub fn GoogleCallbackPage() -> impl IntoView {
                             // Branded moment (auth page) — DESIGN.md Loading State Pattern
                             view! {
                                 <img
-                                    src="/public/trakkt_animated_logo.svg"
+                                    src="/public/trakkt_animated_mark.svg"
                                     alt="Processing"
                                     class="w-12 h-12"
                                 />

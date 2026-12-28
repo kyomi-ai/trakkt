@@ -1,6 +1,6 @@
 # E2E Test Plan
 
-Comprehensive test plan for the Trakkt app starter template. Covers all user-facing authentication, settings, workspace management, and MCP flows. Intended for implementation as Playwright tests.
+Comprehensive test plan for Trakkt. Covers all user-facing authentication, settings, workspace management, and MCP flows. Intended for implementation as Playwright tests.
 
 ---
 

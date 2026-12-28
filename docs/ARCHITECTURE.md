@@ -14,7 +14,7 @@ Built on the same Rust/Axum/Leptos stack as Kyomi, reusing the battle-tested pat
 ## Core Principles
 
 1. **Opinionated, not configurable.** Fixed workflow. Fixed priorities. No custom fields. If you need that, use Jira.
-2. **Single binary.** `./trakkt` and you're running. No Docker Compose with 5 services.
+2. **Single binary.** The server is one `trakkt` binary. No Docker Compose with 5 services.
 3. **Local-first.** Instant UI. Data cached in IndexedDB, synced via WebSocket. Works offline.
 4. **Agent-native.** Built-in MCP server so AI agents can manage issues without custom integrations.
 
@@ -37,7 +37,7 @@ Built on the same Rust/Axum/Leptos stack as Kyomi, reusing the battle-tested pat
 | **Notifications** | In-app only. Assigned to you, mentioned, watching. |
 | **API** | REST + WebSocket. Internal endpoints power the UI; public versioned API (`/api/v1/`) for third-party integrations. |
 | **MCP Server** | Streamable HTTP transport at `/mcp`. Agents can create, update, query issues and comments. |
-| **Self-hosted** | Single binary, SQLite, zero config. |
+| **Self-hosted** | Single binary with PostgreSQL; personal mode uses SQLite with no login. |
 | **SaaS mode** | Postgres + Redis (same binary, env vars switch it). |
 
 ### Explicitly Out of Scope (v1)
@@ -214,7 +214,7 @@ CREATE TABLE sessions (
 | Sync | WebSocket bootstrap/delta protocol, IndexedDB |
 | Auth | Password + passkey (WebAuthn), JWT sessions |
 | KV | Redis (SaaS) / in-memory (self-hosted) |
-| Database | Postgres (SaaS) / SQLite (self-hosted) |
+| Database | Postgres (SaaS and self-hosted) / SQLite (personal) |
 | MCP | Streamable HTTP (SSE) at `/mcp` |
 | Deployment | Single `FROM scratch` Docker image |
 
