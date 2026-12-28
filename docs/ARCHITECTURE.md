@@ -216,7 +216,7 @@ CREATE TABLE sessions (
 | KV | Redis (SaaS) / in-memory (self-hosted) |
 | Database | Postgres (SaaS and self-hosted) / SQLite (personal) |
 | MCP | Streamable HTTP (SSE) at `/mcp` |
-| Deployment | Single `FROM scratch` Docker image |
+| Deployment | Single `debian:bookworm-slim` Docker image |
 
 ### Crate Structure
 
