@@ -1079,8 +1079,7 @@ mod tests {
                 .send_admin_notification(to, "New signup", &[("Name", "Sam Lee")], None)
                 .await
         );
-        let messages = outbox.lock().expect("outbox lock").clone();
-        messages
+        outbox.lock().expect("outbox lock").clone()
     }
 
     #[tokio::test]
