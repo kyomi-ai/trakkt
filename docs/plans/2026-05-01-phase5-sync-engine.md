@@ -8,7 +8,7 @@
 - Kyomi sync engine: `crates/kyomi-auth/src/websocket/`, `sync_log_service.rs`
 - Kyomi client cache: `crates/kyomi-ui/src/cache/`
 - Kyomi WS route: `apps/server/src/routes/websocket.rs`
-- Tane types: `crates/trakkt-types/src/sync.rs` (SyncRequest, SyncResponse, SyncAction, entity_types)
+- Trakkt types: `crates/trakkt-types/src/sync.rs` (SyncRequest, SyncResponse, SyncAction, entity_types)
 
 ## Tasks
 
@@ -99,7 +99,7 @@ Create the IndexedDB persistence layer for offline-first data.
 1. `mod.rs` — Module declarations
 2. `db.rs` — IndexedDB operations:
    - Copy pattern from `crates/kyomi-ui/src/cache/db.rs`
-   - Database name: `tane-sync`, version 1
+   - Database name: `trakkt-sync`, version 1
    - Object stores:
      - `entity_cache` — composite key `"{entity_type}\x00{workspace_id}\x00{entity_id}"` → `{ entity_id, data, updated_at }`
      - `sync_cursors` — key `workspace_id` → `last_sync_id`
@@ -112,7 +112,7 @@ Create the IndexedDB persistence layer for offline-first data.
      - `get_last_sync_id(db, workspace_id) -> Option<i64>`
      - `set_last_sync_id(db, workspace_id, sync_id)`
      - `force_wipe_and_reload(workspace_id)` — wipe IDB + reload page
-   - Schema hash constant for cache versioning: `"tane-2026-05-01-v1"`
+   - Schema hash constant for cache versioning: `"trakkt-2026-05-01-v1"`
 
 ### Task 5: Client-Side SyncStore (Reactive Signals)
 

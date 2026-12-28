@@ -1,9 +1,9 @@
-# Tane — Design Document
+# Trakkt — Design Document
 
 **Date:** 2026-04-30
 **Status:** Draft
 **Author:** Jason Adams
-**Domain:** tane.dev
+**Domain:** trakkt.app
 
 ## Vision
 
@@ -14,7 +14,7 @@ Built on the same Rust/Axum/Leptos stack as Kyomi, reusing the battle-tested pat
 ## Core Principles
 
 1. **Opinionated, not configurable.** Fixed workflow. Fixed priorities. No custom fields. If you need that, use Jira.
-2. **Single binary.** `./tane` and you're running. No Docker Compose with 5 services.
+2. **Single binary.** `./trakkt` and you're running. No Docker Compose with 5 services.
 3. **Local-first.** Instant UI. Data cached in IndexedDB, synced via WebSocket. Works offline.
 4. **Agent-native.** Built-in MCP server so AI agents can manage issues without custom integrations.
 
@@ -49,7 +49,7 @@ Built on the same Rust/Axum/Leptos stack as Kyomi, reusing the battle-tested pat
 | Sub-issues/parent-child | Flat list with labels. Hierarchy creates nightmares. |
 | Custom fields | The whole point is opinionated. |
 | File attachments | Support image URLs in markdown. No upload infrastructure. |
-| Built-in integrations (GitHub, Slack) | Keep the core clean first. Third parties integrate inbound via the public API — Tane doesn't reach out. |
+| Built-in integrations (GitHub, Slack) | Keep the core clean first. Third parties integrate inbound via the public API — Trakkt doesn't reach out. |
 | Automations/rules | Status transitions are manual. |
 | Time tracking | Different product. Never. |
 | Gantt charts | Never. |
@@ -221,7 +221,7 @@ CREATE TABLE sessions (
 ### Crate Structure
 
 ```
-tane/
+trakkt/
 ├── Cargo.toml                  # workspace root
 ├── crates/
 │   ├── trakkt-core/            # db.rs, kv_store.rs, config.rs, error.rs
@@ -311,14 +311,6 @@ Streamable HTTP transport at `/mcp`, served by the same Axum binary.
 | `search_issues` | `query`, `limit?`, `offset?`, `team_key?`/`team_id?`, `status_id?`, `status_category?`, `filters?` (the same composable clauses as `list_issues`, applied in SQL before ranking and paging), `include_comments?`, `include_archived?`, `include_closed?` (deprecated) | Ranked matches `{results, total, has_more, next_offset, truncated}`; no filter is applied unless passed |
 
 All tools write through the same service layer as the UI, which means mutations hit `sync_log` and broadcast to connected WebSocket clients. An agent creating an issue shows up instantly in every open browser tab.
-
-**Resources:**
-
-| Resource | URI Pattern |
-|----------|-------------|
-| Workspace info | `tane://workspace` |
-| Issue detail | `tane://issues/{number}` |
-| Label list | `tane://labels` |
 
 ### Public API
 
@@ -505,33 +497,36 @@ not built and not planned.
 
 ### Deployment Modes
 
-| Mode | Trigger | Database | KV | Auth |
-|------|---------|----------|-----|------|
-| **Self-hosted** | No `DATABASE_URL` | SQLite in `./data/trakkt.db` | In-memory | Password + passkey |
-| **SaaS** | `DATABASE_URL` set | Postgres | Redis | Password + passkey + invite |
+| Mode | `TRAKKT_MODE` | Database | Auth |
+|------|---------------|----------|------|
+| **SaaS** | `saas` | PostgreSQL + Redis | Full auth, email verification required |
+| **Self-hosted** | `self_hosted` | PostgreSQL | Full auth; first user creates account directly if no SMTP |
+| **Personal** | `personal` | SQLite | No login, auto-provisioned user and workspace |
 
 Same pattern as Kyomi. Single binary, behavior switches on environment variables.
 
-**Self-hosted quickstart:**
+**Self-hosted quickstart (Docker):**
 ```bash
-# Download binary
-curl -L https://github.com/jasadams/tane/releases/latest/download/tane-linux-amd64.tar.gz | tar xz
+# Generate the two keys once and keep them
+export JWT_SECRET_KEY="$(openssl rand -base64 32)"
+export ENCRYPTION_KEY="$(openssl rand -base64 32)"
 
-# Run (creates ./data/trakkt.db on first boot)
-./tane
-# → listening on http://localhost:3000
-```
-
-**Docker:**
-```bash
-docker run -v tane-data:/data -p 3000:3000 ghcr.io/jasadams/tane:latest
+docker run -p 8003:8003 \
+  -e DATABASE_URL=postgres://user:pass@host/trakkt \
+  -e JWT_SECRET_KEY \
+  -e ENCRYPTION_KEY \
+  -e TRAKKT_MODE=self_hosted \
+  -e ATTACHMENT_LOCAL_PATH=/home/trakkt/attachments \
+  -v trakkt-attachments:/home/trakkt \
+  ghcr.io/kyomi-ai/trakkt:latest
+# → listening on http://localhost:8003
 ```
 
 ## Design System
 
 Fork Kyomi's design system with a different accent color to establish separate identity.
 
-| Token | Kyomi | Tane |
+| Token | Kyomi | Trakkt |
 |-------|-------|---------|
 | Accent | `#D97706` (amber) | `#0D9488` (teal) |
 | Display font | Instrument Serif | Instrument Serif |
@@ -615,7 +610,7 @@ Start with copy, extract later. Copy the patterns from Kyomi (db.rs, kv_store.rs
 
 ## Competitive Position
 
-| | Tane | Plane | Huly | Linear |
+| | Trakkt | Plane | Huly | Linear |
 |---|---|---|---|---|
 | **Stack** | Rust single binary | Python/Django + React | Svelte + Haskell | Proprietary |
 | **Offline** | Yes (local-first) | No | Partial | Yes |
@@ -628,10 +623,10 @@ Start with copy, extract later. Copy the patterns from Kyomi (db.rs, kv_store.rs
 
 ## Open Questions
 
-1. ~~**Name**~~ — **Tane** (`tane.dev`) ✓
+1. ~~**Name**~~ — **Trakkt** (`trakkt.app`) ✓
 2. ~~**License**~~ — AGPL-3.0 ✓
 3. ~~**Accent color**~~ — Teal `#0D9488` (Tailwind teal-600), hover `#0F766E` (teal-700), light `#CCFBF1` (teal-50) ✓
 4. **Markdown images** — URL-only for v1 (no upload infrastructure). Add S3-compatible storage in v2.
 5. **API tokens for MCP** — stored hashed in an `api_tokens` table. Generated from settings. Scoped per workspace.
-6. ~~**GitHub org**~~ — `jasadams/tane` (private, personal org) ✓
-7. **Issue prefix** — configurable workspace slug (e.g. `TRK-42`) or fixed `TANE-42`? Recommendation: configurable slug.
+6. ~~**GitHub org**~~ — `kyomi-ai/trakkt` ✓
+7. **Issue prefix** — configurable workspace slug (e.g. `TRK-42`) or fixed `TRAKKT-42`? Recommendation: configurable slug.

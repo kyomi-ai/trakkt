@@ -2,7 +2,7 @@
 # Trakkt — CI (Pull Request Checks)
 # =============================================================================
 # Runs on every PR to main, including new pushes to existing PRs.
-# Eight jobs, all independent — they run in parallel, so PR wall-clock is the
+# Nine jobs, all independent — they run in parallel, so PR wall-clock is the
 # slowest job, not the sum:
 #   1. lint-suppression — blocks new #[allow(...)] and = "allow" in Cargo.toml
 #   2. migration-consistency — blocks duplicate/diverging migration versions
@@ -14,6 +14,7 @@
 #   7. postgres-dialect (slow) — runs the dual-dialect suite against a real
 #      Postgres service container; the only job that executes an `is_pg` query arm
 #   8. trivy-scan (~30s) — Trivy filesystem vulnerability scanner (HIGH/CRITICAL)
+#   9. old-name — blocks the retired template name in tracked text and file names
 # =============================================================================
 
 name: CI
@@ -120,6 +121,27 @@ jobs:
 
       - name: Check for pool access inside open transactions
         run: scripts/check-tx-pool.py
+
+  # ---------------------------------------------------------------------------
+  # Fast check: the name of the template Trakkt was built from stays gone
+  #
+  # Scans every tracked file and file name. Images are matched by name only, so a
+  # new picture still has to be looked at. See the script header for what counts.
+  # ---------------------------------------------------------------------------
+  old-name:
+    name: Retired Name
+    runs-on: ubuntu-latest
+    # A text search over the checkout, well under a second locally; 5 is the same
+    # floor the other fast checks use.
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Self-test the check
+        run: scripts/check-old-name.py --self-test
+
+      - name: Check for the retired name
+        run: scripts/check-old-name.py
 
   # ---------------------------------------------------------------------------
   # Slow check: cargo clippy (compiles + lints the entire workspace)

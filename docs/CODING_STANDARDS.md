@@ -1,4 +1,4 @@
-# Tane Coding Standards
+# Trakkt Coding Standards
 
 Standards learned from code reviews. All implementers MUST follow these rules.
 

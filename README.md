@@ -68,11 +68,17 @@ cargo run --package trakkt-server
 ```bash
 docker pull ghcr.io/kyomi-ai/trakkt:latest
 
-docker run -p 3100:3100 \
+# Generate the two keys once and keep them
+export JWT_SECRET_KEY="$(openssl rand -base64 32)"
+export ENCRYPTION_KEY="$(openssl rand -base64 32)"
+
+docker run -p 8003:8003 \
   -e DATABASE_URL=postgres://user:pass@host/trakkt \
-  -e JWT_SECRET_KEY=your-secret-key \
-  -e ENCRYPTION_KEY=your-encryption-key \
+  -e JWT_SECRET_KEY \
+  -e ENCRYPTION_KEY \
   -e TRAKKT_MODE=self_hosted \
+  -e ATTACHMENT_LOCAL_PATH=/home/trakkt/attachments \
+  -v trakkt-attachments:/home/trakkt \
   ghcr.io/kyomi-ai/trakkt:latest
 ```
 

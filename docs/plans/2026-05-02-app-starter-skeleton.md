@@ -1,6 +1,6 @@
 # App Starter Skeleton
 
-**Goal:** Get the Tane app starter to a working state where you can sign in (password, passkey, Google OAuth), see settings pages, and have MCP/OAuth infrastructure ready. No domain-specific features yet.
+**Goal:** Get the Trakkt app starter to a working state where you can sign in (password, passkey, Google OAuth), see settings pages, and have MCP/OAuth infrastructure ready. No domain-specific features yet.
 
 ## Approach
 
@@ -19,7 +19,7 @@ Copy from `crates/kyomi-auth/src/` to `crates/trakkt-auth/src/`:
 - `credential_service.rs` — manages user auth methods (password, passkey, Google)
 - `onboarding_service.rs` — new user setup flow
 
-**After copying:** `sed -i 's/kyomi/tane/g'` on each file, update `lib.rs` to export them, `cargo check -p trakkt-auth` and fix errors.
+**After copying:** `sed -i 's/kyomi/trakkt/g'` on each file, update `lib.rs` to export them, `cargo check -p trakkt-auth` and fix errors.
 
 **Do NOT copy:** analytics, billing, chat, collection, copilot, dashboard, datasource, embedding, feedback, learning, linear, push, sql_history, stripe, subscription, watch, workspace_ai_config, workspace_secrets, connect_token. These are Kyomi domain-specific.
 
@@ -103,6 +103,6 @@ Wire the MCP route handler to use a real (but empty) tool registry. The MCP serv
 ## For each task
 
 1. `cp` file from Kyomi
-2. `sed -i 's/kyomi_core/trakkt_core/g; s/kyomi-core/trakkt-core/g; s/kyomi_auth/trakkt_auth/g; s/kyomi-auth/trakkt-auth/g; s/kyomi_ui/trakkt_ui/g; s/kyomi-ui/trakkt-ui/g; s/kyomi_types/trakkt_types/g; s/Kyomi/Tane/g; s/kyomi/tane/g'`
+2. `sed -i 's/kyomi_core/trakkt_core/g; s/kyomi-core/trakkt-core/g; s/kyomi_auth/trakkt_auth/g; s/kyomi-auth/trakkt-auth/g; s/kyomi_ui/trakkt_ui/g; s/kyomi-ui/trakkt-ui/g; s/kyomi_types/trakkt_types/g; s/Kyomi/Trakkt/g; s/kyomi/trakkt/g'`
 3. `cargo check` and fix compile errors by removing references to missing modules
 4. Do NOT rewrite any function

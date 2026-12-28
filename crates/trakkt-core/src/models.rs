@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Database model types — minimal structs that match the Tane schema.
+//! Database model types — minimal structs that match the Trakkt schema.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

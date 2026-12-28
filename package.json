@@ -1,4 +1,5 @@
 {
+  "name": "trakkt",
   "dependencies": {
     "@playwright/test": "^1.59.1",
     "argon2": "^0.44.0",

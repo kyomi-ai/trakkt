@@ -47,6 +47,7 @@ async-stripe-types = { workspace = true }
 # this crate's `#[cfg(test)]` modules use to bound every receive on a delivery
 # channel. A dev-dependency, so the feature is off in the production build.
 [dev-dependencies]
+mail-parser = "1.1.2"
 trakkt-core = { workspace = true, features = ["test-helpers"] }
 
 [lints]
