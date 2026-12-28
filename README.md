@@ -33,32 +33,37 @@ Built with Rust, Axum, Leptos, and Tailwind CSS. Ships as a single binary with t
 
 ### Personal Mode (simplest)
 
-No database server needed — uses SQLite, no login required:
+No database server needed — uses SQLite, no login required. Needs Rust, the WASM target (`rustup target add wasm32-unknown-unknown`), [Trunk](https://trunkrs.dev) and the [tailwindcss CLI](https://tailwindcss.com/blog/standalone-cli) v4:
 
 ```bash
 git clone https://github.com/kyomi-ai/trakkt.git
 cd trakkt
-cp .env.example .env
 
 # Build frontend
 cd crates/trakkt-ui && trunk build && cd ../..
+
+# Configure (the two keys can be new each time you try this out; keep them for real data)
+mkdir -p data
+export DATABASE_URL=sqlite://data/trakkt.db
+export JWT_SECRET_KEY="$(openssl rand -base64 32)"
+export ENCRYPTION_KEY="$(openssl rand -base64 32)"
 
 # Run (SQLite, no auth)
 TRAKKT_MODE=personal cargo run --package trakkt-server
 ```
 
-Visit `http://localhost:3100`.
+Visit `http://localhost:8003`.
 
 ### Self-Hosted Mode (team)
 
 Requires PostgreSQL:
 
 ```bash
-# Set up .env with your PostgreSQL connection
-DATABASE_URL=postgres://user:pass@localhost:5432/trakkt
-JWT_SECRET_KEY=$(openssl rand -base64 32)
-ENCRYPTION_KEY=$(openssl rand -base64 32)
-TRAKKT_MODE=self_hosted
+# Set your PostgreSQL connection; generate the two keys once and keep them
+export DATABASE_URL=postgres://user:pass@localhost:5432/trakkt
+export JWT_SECRET_KEY="$(openssl rand -base64 32)"
+export ENCRYPTION_KEY="$(openssl rand -base64 32)"
+export TRAKKT_MODE=self_hosted
 
 cargo run --package trakkt-server
 ```
@@ -68,11 +73,17 @@ cargo run --package trakkt-server
 ```bash
 docker pull ghcr.io/kyomi-ai/trakkt:latest
 
-docker run -p 3100:3100 \
+# Generate the two keys once and keep them
+export JWT_SECRET_KEY="$(openssl rand -base64 32)"
+export ENCRYPTION_KEY="$(openssl rand -base64 32)"
+
+docker run -p 8003:8003 \
   -e DATABASE_URL=postgres://user:pass@host/trakkt \
-  -e JWT_SECRET_KEY=your-secret-key \
-  -e ENCRYPTION_KEY=your-encryption-key \
+  -e JWT_SECRET_KEY \
+  -e ENCRYPTION_KEY \
   -e TRAKKT_MODE=self_hosted \
+  -e ATTACHMENT_LOCAL_PATH=/home/trakkt/attachments \
+  -v trakkt-attachments:/home/trakkt \
   ghcr.io/kyomi-ai/trakkt:latest
 ```
 

@@ -83,7 +83,7 @@ Preset label palette:
 
 ## Brand
 
-- **Logo:** TBD -- geometric mark with teal accent.
+- **Logo:** two square brackets in teal (`trakkt-logo.svg`); white (`trakkt-logo-reversed.svg`) on teal.
 - **Domain:** trakkt.app
 
 ## Typography
@@ -158,20 +158,6 @@ Each semantic color has background and border variants for alerts:
 - Info: bg #EFF6FF, border #BFDBFE
 
 These are for system-level feedback (toast notifications, alert banners). Never used for status or priority indicators.
-
-### CSS Token Migration
-
-The CSS (`main.css`) currently uses Kyomi's palette and must be updated to match this design system:
-
-| CSS Token | Current (Kyomi) | Target (Trakkt) | Notes |
-|-----------|----------------|-----------------|-------|
-| `--color-primary` | #4f46e5 (indigo) | #0D9488 (teal) | Brand accent |
-| `--color-primary-foreground` | #ffffff | #ffffff | No change |
-| `--color-accent` | #FEF3C7 (amber) | #CCFBF1 (teal light) | Light accent bg |
-| `--color-accent-foreground` | #1C1917 | #0D9488 | Accent text |
-| `--color-ring` | #4f46e5 (indigo) | #0D9488 (teal) | Focus ring |
-
-Also rename CSS class `prose-tane` to `prose-trakkt` and update all comments referencing "Tane" or "amber".
 
 ### Dark Mode
 
@@ -584,5 +570,5 @@ Default size: `px-3.5 py-[7px]`. Small: `px-2.5 py-[5px]`, 12px font.
 | 2026-05-08 | Icons for system state, color for users | Priority uses bar-chart icons (no color except urgent red). Status uses circle variants. Color reserved for labels and teams. Reduces visual noise and prevents system colors from competing with user-assigned label colors. |
 | 2026-05-08 | Linear-density issue rows (36px) | Tighter rows maximize information per screen. Priority-first row order enables fast triage scanning. |
 | 2026-05-08 | Linear-style searchable dropdowns | Every metadata field opens a searchable, keyboard-navigable dropdown with icon + checkmark + keyboard hints. Core interaction pattern. |
-| 2026-05-08 | Rename Tane -> Trakkt, domain -> trakkt.app | Project identity update. CSS class `prose-tane` to be renamed to `prose-trakkt`. |
-| 2026-05-08 | CSS migration from Kyomi palette | main.css still uses Kyomi's indigo/amber tokens. Must be updated to teal per the migration table in this document. |
+| 2026-05-08 | Name Trakkt, domain trakkt.app | Project identity. |
+| 2026-05-08 | CSS migration from Kyomi palette | main.css moved from Kyomi's indigo/amber tokens to teal. |

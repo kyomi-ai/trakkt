@@ -168,8 +168,7 @@ pub async fn exchange_code_for_tokens(
 
 /// Refresh a Google OAuth access token using the application's credentials.
 ///
-/// This is for the `tane_oauth` auth mode where the user connected via the
-/// app's own Google OAuth client. Uses `GOOGLE_OAUTH_CLIENT_ID` /
+/// This is for users who connected via the app's own Google OAuth client. Uses `GOOGLE_OAUTH_CLIENT_ID` /
 /// `GOOGLE_OAUTH_CLIENT_SECRET` (not per-datasource credentials).
 ///
 /// Matches Python's `credentials.refresh(request)` in `get_oauth_credentials()`.

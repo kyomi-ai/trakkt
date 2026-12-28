@@ -215,8 +215,7 @@ impl Config {
             // backend those tests actually run on: the in-memory SQLite
             // `test_pool` opens.
             //
-            // Until TRA-10002 it read
-            // `postgres://tane_test:test@localhost:5434/tane_test`, from an
+            // Until TRA-10002 it was a Postgres URL on localhost:5434, from an
             // env-var default inherited with the code. On the development
             // machines 5434 is another project's *test* Postgres — the ladder
             // is recorded on `test_helpers::dual_backend::DEFAULT_PG_TEST_URL`,

@@ -630,7 +630,7 @@ mod wasm_tests {
         // edge to miss.
         let waker = futures::task::noop_waker();
         let mut cx = Context::from_waker(&waker);
-        let mut waiter = Box::pin(gate.opened());
+        let mut waiter = std::pin::pin!(gate.opened());
         assert_eq!(
             waiter.as_mut().poll(&mut cx),
             Poll::Ready(()),

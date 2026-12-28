@@ -22,7 +22,7 @@ use lettre::{
 static LOGO_BYTES: &[u8] =
     include_bytes!("../../../assets/trakkt_email_logo.png");
 
-/// Content-ID used in `<img src="cid:trakkt_logo">`.
+/// Content-ID the templates reference the logo by.
 const LOGO_CID: &str = "trakkt_logo";
 
 /// SMTP email service.
@@ -39,6 +39,9 @@ pub struct EmailService {
     from_name: String,
     /// Base URL for the frontend app (e.g. `https://app.trakkt.app`).
     frontend_url: String,
+    /// When set, finished messages are collected here instead of going to SMTP.
+    #[cfg(test)]
+    outbox: Option<std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>>,
 }
 
 impl EmailService {
@@ -76,6 +79,8 @@ impl EmailService {
             from_email,
             from_name,
             frontend_url,
+            #[cfg(test)]
+            outbox: None,
         }
     }
 
@@ -206,6 +211,12 @@ impl EmailService {
             }
         };
 
+        #[cfg(test)]
+        if let Some(outbox) = &self.outbox {
+            outbox.lock().expect("outbox lock").push(message.formatted());
+            return true;
+        }
+
         let creds = Credentials::new(smtp_user.to_string(), smtp_password.to_string());
 
         // Build the SMTP transport. Configuration errors (bad hostname, invalid
@@ -301,7 +312,7 @@ impl EmailService {
             <a href="{frontend_url}/unsubscribe?email={escaped_email}">Unsubscribe</a> &middot;
             <a href="{frontend_url}/privacy">Privacy</a> &middot;
             <a href="{frontend_url}/terms">Terms</a> &middot;
-            <a href="{frontend_url}" style="color: #4f46e5;">trakkt.app</a>
+            <a href="{frontend_url}" style="color: #0D9488;">trakkt.app</a>
         </p>"#
         );
 
@@ -353,18 +364,27 @@ This invitation will expire in 7 days.
             )
         };
 
-        let html_body = format!(
-            r#"
-        <h1>{subject}</h1>
-        <p>{body_text}</p>
+        let escaped_frontend = html_escape(&self.frontend_url);
+        let escaped_subject = html_escape(&subject);
+        let escaped_body = html_escape(&body_text);
+
+        let body_html = format!(
+            r#"<h1>{escaped_subject}</h1>
+
+        <p>{escaped_body}</p>
+
         <div class="cta">
-            <a href="{frontend_url}/settings/team" class="button">View in Settings</a>
-        </div>
-"#,
-            subject = subject,
-            body_text = body_text,
-            frontend_url = self.frontend_url,
+            <a href="{escaped_frontend}/settings/team" class="button">View in Settings</a>
+        </div>"#
         );
+
+        let footer_html = format!(
+            r#"<p style="margin: 0;">
+            <a href="{escaped_frontend}" style="color: #0D9488;">trakkt.app</a>
+        </p>"#
+        );
+
+        let html_body = email_template(&escaped_frontend, &body_html, &footer_html);
 
         let text_body = format!("{subject}\n\n{body_text}\n\nView: {}/settings/team\n", self.frontend_url);
 
@@ -400,7 +420,7 @@ This invitation will expire in 7 days.
             <a href="{escaped_link}" class="button">Create New Passkey</a>
         </div>
 
-        <p style="color: #e74c3c; font-size: 14px;"><strong>This link expires in 15 minutes and can only be used once.</strong></p>
+        <p class="warning" style="color: #e74c3c; font-size: 14px;"><strong>This link expires in 15 minutes and can only be used once.</strong></p>
 
         <p>If you didn't request this, please ignore this email. Your account is secure—no changes have been made.</p>
 
@@ -412,7 +432,7 @@ This invitation will expire in 7 days.
             You're receiving this because you requested account recovery for Trakkt.
         </p>
         <p style="margin: 0;">
-            <a href="{escaped_frontend}" style="color: #4f46e5;">trakkt.app</a>
+            <a href="{escaped_frontend}" style="color: #0D9488;">trakkt.app</a>
         </p>"#
         );
 
@@ -473,7 +493,7 @@ You're receiving this email because you requested account recovery for Trakkt.
             <a href="{escaped_link}" class="button">Recover Account</a>
         </div>
 
-        <p style="color: #e74c3c; font-size: 14px;"><strong>This link expires in 15 minutes and can only be used once.</strong></p>
+        <p class="warning" style="color: #e74c3c; font-size: 14px;"><strong>This link expires in 15 minutes and can only be used once.</strong></p>
 
         <p>If you didn't request this, please ignore this email. Your account is secure—no changes have been made.</p>
 
@@ -485,7 +505,7 @@ You're receiving this email because you requested account recovery for Trakkt.
             You're receiving this because you requested account recovery for Trakkt.
         </p>
         <p style="margin: 0;">
-            <a href="{escaped_frontend}" style="color: #4f46e5;">trakkt.app</a>
+            <a href="{escaped_frontend}" style="color: #0D9488;">trakkt.app</a>
         </p>"#
         );
 
@@ -546,7 +566,7 @@ You're receiving this email because you requested account recovery for Trakkt.
             <a href="{escaped_link}" class="button">Verify Email Address</a>
         </div>
 
-        <p style="color: #e74c3c; font-size: 14px;"><strong>This link expires in 24 hours.</strong></p>
+        <p class="warning" style="color: #e74c3c; font-size: 14px;"><strong>This link expires in 24 hours.</strong></p>
 
         <p>If you didn't create a Trakkt account, please ignore this email.</p>
 
@@ -558,7 +578,7 @@ You're receiving this email because you requested account recovery for Trakkt.
             You're receiving this because someone signed up for Trakkt with this email address.
         </p>
         <p style="margin: 0;">
-            <a href="{escaped_frontend}" style="color: #4f46e5;">trakkt.app</a>
+            <a href="{escaped_frontend}" style="color: #0D9488;">trakkt.app</a>
         </p>"#
         );
 
@@ -625,7 +645,7 @@ You're receiving this because someone signed up for Trakkt with this email addre
         </p>
         <p style="margin: 0;">
             <a href="{frontend_url}/unsubscribe?email={escaped_email}">Unsubscribe</a> &middot;
-            <a href="{frontend_url}" style="color: #4f46e5;">trakkt.app</a>
+            <a href="{frontend_url}" style="color: #0D9488;">trakkt.app</a>
         </p>"#
         );
 
@@ -734,10 +754,6 @@ fn email_template(frontend_url: &str, body_html: &str, footer_html: &str) -> Str
             padding: 16px 0;
             border-bottom: 1px solid #E8E5DE;
         }}
-        .logo-img {{
-            height: 48px;
-            width: auto;
-        }}
         .content {{
             padding: 20px 0;
         }}
@@ -765,8 +781,8 @@ fn email_template(frontend_url: &str, body_html: &str, footer_html: &str) -> Str
             margin: 12px 0;
         }}
         .highlight {{
-            background-color: #fffbeb;
-            border-left: 4px solid #4f46e5;
+            background-color: #CCFBF1;
+            border-left: 4px solid #0D9488;
             padding: 16px;
             margin: 24px 0;
             border-radius: 0 8px 8px 0;
@@ -777,7 +793,7 @@ fn email_template(frontend_url: &str, body_html: &str, footer_html: &str) -> Str
         }}
         .button {{
             display: inline-block;
-            background-color: #4f46e5;
+            background-color: #0D9488;
             color: #ffffff !important;
             padding: 14px 28px;
             text-decoration: none;
@@ -804,7 +820,9 @@ fn email_template(frontend_url: &str, body_html: &str, footer_html: &str) -> Str
             body {{ background-color: #12100F !important; color: #F5F3EF !important; }}
             h1, h2, h3 {{ color: #F5F3EF !important; }}
             p {{ color: #A8A29E !important; }}
+            .warning {{ color: #e74c3c !important; }}
             .header {{ border-bottom-color: #2E2925 !important; }}
+            .brand-name {{ color: #F5F3EF !important; }}
             .highlight {{ background-color: #2C241E !important; }}
             .feature {{ color: #A8A29E !important; }}
             .footer {{ border-top-color: #2E2925 !important; color: #78716C !important; }}
@@ -813,11 +831,7 @@ fn email_template(frontend_url: &str, body_html: &str, footer_html: &str) -> Str
     </style>
 </head>
 <body style="background-color: #FAFAF8; color: #1C1917;">
-    <div class="header">
-        <a href="{frontend_url}" style="text-decoration: none;">
-            <img src="cid:trakkt_logo" alt="Trakkt" class="logo-img" style="height: 48px; width: auto;">
-        </a>
-    </div>
+    {header}
     <div class="content">
         {body_html}
     </div>
@@ -825,7 +839,8 @@ fn email_template(frontend_url: &str, body_html: &str, footer_html: &str) -> Str
         {footer_html}
     </div>
 </body>
-</html>"#
+</html>"#,
+        header = logo_header(frontend_url)
     )
 }
 
@@ -880,6 +895,7 @@ fn admin_email_template(frontend_url: &str, subject: &str, sections_html: &str) 
             body {{ background-color: #12100F !important; color: #F5F3EF !important; }}
             h2 {{ color: #F5F3EF !important; }}
             .header {{ border-bottom-color: #2E2925 !important; }}
+            .brand-name {{ color: #F5F3EF !important; }}
             .footer {{ border-top-color: #2E2925 !important; color: #78716C !important; }}
             .footer a {{ color: #A8A29E !important; }}
             td {{ color: #A8A29E !important; }}
@@ -888,20 +904,33 @@ fn admin_email_template(frontend_url: &str, subject: &str, sections_html: &str) 
     </style>
 </head>
 <body>
-    <div class="header">
-        <a href="{frontend_url}" style="text-decoration: none;">
-            <img src="cid:trakkt_logo" alt="Trakkt" style="height: 48px; width: auto;">
-        </a>
-    </div>
+    {header}
     <h2 style="margin:0 0 16px 0;">{subject}</h2>
     <table style="border-collapse:collapse;width:100%;font-size:14px;">
         {sections_html}
     </table>
     <div class="footer">
-        <p style="margin:0;"><a href="{frontend_url}" style="color: #4f46e5;">trakkt.app</a></p>
+        <p style="margin:0;"><a href="{frontend_url}" style="color: #0D9488;">trakkt.app</a></p>
     </div>
 </body>
-</html>"#
+</html>"#,
+        header = logo_header(frontend_url)
+    )
+}
+
+/// The logo mark beside the product name, linked to the app.
+///
+/// The name is live text rather than part of the picture: it follows the mail
+/// app's light or dark colours and is still there when images are blocked. That
+/// is also why the image's `alt` is empty — it would only repeat the name.
+fn logo_header(frontend_url: &str) -> String {
+    format!(
+        r#"<div class="header">
+        <a href="{frontend_url}" style="text-decoration: none;">
+            <img src="cid:{LOGO_CID}" alt="" width="48" height="48" style="vertical-align: middle;">
+            <span class="brand-name" style="vertical-align: middle; font-size: 24px; font-weight: 700; color: #1C1917;">Trakkt</span>
+        </a>
+    </div>"#
     )
 }
 
@@ -934,6 +963,7 @@ mod tests {
             from_email: "noreply@trakkt.app".to_string(),
             from_name: "Trakkt".to_string(),
             frontend_url: "https://app.trakkt.app".to_string(),
+            outbox: None,
         };
         assert!(!service.is_configured());
     }
@@ -948,6 +978,7 @@ mod tests {
             from_email: "noreply@trakkt.app".to_string(),
             from_name: "Trakkt".to_string(),
             frontend_url: "https://app.trakkt.app".to_string(),
+            outbox: None,
         };
         assert!(service.is_configured());
     }
@@ -972,6 +1003,7 @@ mod tests {
             from_email: "noreply@trakkt.app".to_string(),
             from_name: "Trakkt".to_string(),
             frontend_url: "https://app.trakkt.app".to_string(),
+            outbox: None,
         };
 
         let result = service
@@ -990,11 +1022,135 @@ mod tests {
             from_email: "noreply@trakkt.app".to_string(),
             from_name: "Trakkt".to_string(),
             frontend_url: "https://app.trakkt.app".to_string(),
+            outbox: None,
         };
 
         let result = service
             .send_workspace_invitation("test@example.com", "My Workspace", "Jane Doe", "admin")
             .await;
         assert!(!result);
+    }
+
+    type Outbox = std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+
+    /// A configured service that keeps its finished messages instead of
+    /// connecting anywhere.
+    fn capturing_service() -> (EmailService, Outbox) {
+        let outbox = Outbox::default();
+        let service = EmailService {
+            smtp_host: Some("smtp.example.com".to_string()),
+            smtp_port: 587,
+            smtp_user: Some("user@example.com".to_string()),
+            smtp_password: Some("password".to_string()),
+            from_email: "noreply@trakkt.app".to_string(),
+            from_name: "Trakkt".to_string(),
+            frontend_url: "https://app.trakkt.app".to_string(),
+            outbox: Some(outbox.clone()),
+        };
+        (service, outbox)
+    }
+
+    fn html_of(raw: &[u8]) -> String {
+        let message = mail_parser::MessageParser::default()
+            .parse(raw)
+            .expect("a well-formed message");
+        message.body_html(0).expect("an HTML body").into_owned()
+    }
+
+    /// One message from every `send_*` method, both ownership variants included.
+    async fn every_email() -> Vec<Vec<u8>> {
+        let (service, outbox) = capturing_service();
+        let to = "sam@example.com";
+        let link = "https://app.trakkt.app/complete?token=example";
+        assert!(service.send_workspace_invitation(to, "Acme", "Jane Doe", "member").await);
+        for variant in ["initiated", "confirmation"] {
+            assert!(
+                service
+                    .send_ownership_transfer(to, "Acme", "Jane Doe", "Sam Lee", variant)
+                    .await
+            );
+        }
+        assert!(service.send_passkey_recovery(to, "Sam", link).await);
+        assert!(service.send_account_recovery(to, "Sam", link).await);
+        assert!(service.send_verification_email(to, "Sam", link).await);
+        assert!(service.send_subscription_welcome(to).await);
+        assert!(
+            service
+                .send_admin_notification(to, "New signup", &[("Name", "Sam Lee")], None)
+                .await
+        );
+        outbox.lock().expect("outbox lock").clone()
+    }
+
+    #[tokio::test]
+    async fn every_email_shows_the_logo_and_name() {
+        let messages = every_email().await;
+        assert_eq!(messages.len(), 8);
+        for raw in &messages {
+            let message = mail_parser::MessageParser::default()
+                .parse(raw)
+                .expect("a well-formed message");
+            let subject = message.subject().expect("a subject").to_string();
+
+            let html = html_of(raw);
+            assert!(
+                html.contains(r#"<img src="cid:trakkt_logo" alt="""#),
+                "{subject}: the HTML does not show the logo"
+            );
+            assert!(
+                html.contains(">Trakkt</span>"),
+                "{subject}: the product name is not written beside the logo"
+            );
+
+            let logo = message
+                .parts()
+                .find(|part| part.content_id() == Some(LOGO_CID))
+                .unwrap_or_else(|| panic!("{subject}: no logo attached"));
+            assert_eq!(logo.decoded().as_ref(), LOGO_BYTES, "{subject}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ownership_transfer_shows_markup_in_names_as_text() {
+        let (service, outbox) = capturing_service();
+        for variant in ["initiated", "confirmation"] {
+            assert!(
+                service
+                    .send_ownership_transfer(
+                        "sam@example.com",
+                        "<b>Acme</b>",
+                        "<i>Jane</i>",
+                        "<u>Sam</u>",
+                        variant,
+                    )
+                    .await
+            );
+        }
+        let messages = outbox.lock().expect("outbox lock").clone();
+        for raw in &messages {
+            let html = html_of(raw);
+            assert!(html.contains("&lt;b&gt;Acme&lt;&#x2F;b&gt;"), "{html}");
+            for tag in ["<b>", "<i>", "<u>"] {
+                assert!(!html.contains(tag), "{tag} reached the HTML as markup");
+            }
+        }
+        assert!(html_of(&messages[0]).contains("&lt;i&gt;Jane&lt;&#x2F;i&gt;"));
+        assert!(html_of(&messages[1]).contains("&lt;u&gt;Sam&lt;&#x2F;u&gt;"));
+    }
+
+    #[tokio::test]
+    async fn expiry_warnings_stay_red_in_dark_mode() {
+        // The dark-mode rule colours every `p` with `!important`, which beats an
+        // inline colour, so the warnings need their own dark-mode rule.
+        let warned: Vec<String> = every_email()
+            .await
+            .iter()
+            .map(|raw| html_of(raw))
+            .filter(|html| html.contains(r#"<p class="warning""#))
+            .collect();
+        assert_eq!(warned.len(), 3, "passkey recovery, account recovery and verification");
+        for html in warned {
+            assert!(html.contains(".warning { color: #e74c3c !important; }"));
+        }
     }
 }

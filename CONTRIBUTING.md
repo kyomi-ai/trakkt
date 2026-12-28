@@ -20,6 +20,7 @@ To sign:
 - PostgreSQL 16+
 - Redis (optional — in-memory KV used if not configured)
 - [tailwindcss CLI](https://tailwindcss.com/blog/standalone-cli) v4
+- [Trunk](https://trunkrs.dev) and the WASM target (`rustup target add wasm32-unknown-unknown`)
 
 ### Running Locally
 
@@ -28,21 +29,20 @@ To sign:
 git clone https://github.com/kyomi-ai/trakkt.git
 cd trakkt
 
-# Copy environment config
-cp .env.example .env
-# Edit .env with your database credentials
-
-# Run database migrations
-cargo run --package trakkt-server -- migrate
-
 # Build the WASM frontend (in one terminal)
 cd crates/trakkt-ui && trunk build --watch
 
-# Run the server (in another terminal)
+# Run the server (in another terminal, from the repository root).
+# Database migrations run when it starts.
+# Generate the two keys once and reuse them: they protect what is in the database.
+export DATABASE_URL=postgres://user:pass@localhost:5432/trakkt
+export JWT_SECRET_KEY="$(openssl rand -base64 32)"
+export ENCRYPTION_KEY="$(openssl rand -base64 32)"
+export TRAKKT_MODE=self_hosted
 cargo run --package trakkt-server
 ```
 
-The app runs at `http://localhost:3100` by default.
+The app runs at `http://localhost:8003` by default.
 
 ### Running Tests
 

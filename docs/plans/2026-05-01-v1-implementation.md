@@ -1,4 +1,4 @@
-# Tane V1 Implementation Plan
+# Trakkt V1 Implementation Plan
 
 **Date:** 2026-05-01
 **Goal:** Working issue tracker with auth, issues CRUD, list/detail/board views, and full design system.
@@ -127,7 +127,7 @@ Shared DTOs and enums, WASM-safe (no server dependencies).
 
 #### Task 3: trakkt-ui Scaffold + Design System
 
-Set up the Leptos frontend with Trunk, Tailwind CSS 4, and the full Tane design system.
+Set up the Leptos frontend with Trunk, Tailwind CSS 4, and the full Trakkt design system.
 
 **Files to create:**
 
@@ -247,11 +247,11 @@ Create the Axum server binary that boots, runs migrations, and serves the Leptos
 **Files to create:**
 
 1. `apps/server/Cargo.toml`:
-   - Binary name: `tane`
-   - Dependencies: all tane crates, axum 0.8, tokio, tower, tower-http (cors, normalize-path, trace, limit), sqlx, serde, serde_json, tracing, tracing-subscriber, uuid, chrono, rust-embed, any_spawner, webauthn-rs (optional for later)
+   - Binary name: `trakkt`
+   - Dependencies: all trakkt crates, axum 0.8, tokio, tower, tower-http (cors, normalize-path, trace, limit), sqlx, serde, serde_json, tracing, tracing-subscriber, uuid, chrono, rust-embed, any_spawner, webauthn-rs (optional for later)
 
 2. `apps/server/src/main.rs` — Startup sequence (copy Kyomi pattern):
-   - Health subcommand (`tane health`)
+   - Health subcommand (`trakkt health`)
    - Init tracing
    - Load Config from env
    - Connect to database (auto-detect + migrations)
@@ -470,7 +470,7 @@ All server functions use `#[server(prefix = "/leptos-api")]`, extract auth via `
 
 #### Task 9: UI Components
 
-Tane-specific UI components, following the design system. These live in `crates/trakkt-ui/src/components/`.
+Trakkt-specific UI components, following the design system. These live in `crates/trakkt-ui/src/components/`.
 
 **Files to create:**
 

@@ -53,9 +53,6 @@ pub enum Error {
     SerdeJson(#[from] serde_json::Error),
 }
 
-// TODO: add tane_connect_protocol::Error conversion if needed
-// impl From<tane_connect_protocol::Error> for Error { ... }
-
 impl Error {
     /// Returns `true` if this error is transient and the operation may succeed
     /// on a subsequent attempt.
