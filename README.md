@@ -38,27 +38,32 @@ No database server needed — uses SQLite, no login required:
 ```bash
 git clone https://github.com/kyomi-ai/trakkt.git
 cd trakkt
-cp .env.example .env
 
 # Build frontend
 cd crates/trakkt-ui && trunk build && cd ../..
+
+# Configure (the two keys can be new each time you try this out; keep them for real data)
+mkdir -p data
+export DATABASE_URL=sqlite://data/trakkt.db
+export JWT_SECRET_KEY="$(openssl rand -base64 32)"
+export ENCRYPTION_KEY="$(openssl rand -base64 32)"
 
 # Run (SQLite, no auth)
 TRAKKT_MODE=personal cargo run --package trakkt-server
 ```
 
-Visit `http://localhost:3100`.
+Visit `http://localhost:8003`.
 
 ### Self-Hosted Mode (team)
 
 Requires PostgreSQL:
 
 ```bash
-# Set up .env with your PostgreSQL connection
-DATABASE_URL=postgres://user:pass@localhost:5432/trakkt
-JWT_SECRET_KEY=$(openssl rand -base64 32)
-ENCRYPTION_KEY=$(openssl rand -base64 32)
-TRAKKT_MODE=self_hosted
+# Set your PostgreSQL connection; generate the two keys once and keep them
+export DATABASE_URL=postgres://user:pass@localhost:5432/trakkt
+export JWT_SECRET_KEY="$(openssl rand -base64 32)"
+export ENCRYPTION_KEY="$(openssl rand -base64 32)"
+export TRAKKT_MODE=self_hosted
 
 cargo run --package trakkt-server
 ```
