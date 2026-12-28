@@ -33,7 +33,7 @@ Built with Rust, Axum, Leptos, and Tailwind CSS. Ships as a single binary with t
 
 ### Personal Mode (simplest)
 
-No database server needed — uses SQLite, no login required:
+No database server needed — uses SQLite, no login required. Needs Rust, the WASM target (`rustup target add wasm32-unknown-unknown`), [Trunk](https://trunkrs.dev) and the [tailwindcss CLI](https://tailwindcss.com/blog/standalone-cli) v4:
 
 ```bash
 git clone https://github.com/kyomi-ai/trakkt.git
