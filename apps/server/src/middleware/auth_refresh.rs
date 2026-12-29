@@ -20,9 +20,11 @@
 //! token-rotation churn; locking here would cascade into user-visible latency
 //! spikes on every session resume.
 
+use std::net::SocketAddr;
+
 use axum::{
     body::Body,
-    extract::State,
+    extract::{ConnectInfo, State},
     http::{HeaderMap, HeaderValue, Request},
     middleware::Next,
     response::Response,
@@ -64,9 +66,15 @@ pub async fn auth_refresh_middleware(
     let refresh_cookie = extract_cookie(req.headers(), refresh_cookie_name);
 
     let refreshed = if let Some(refresh_value) = refresh_cookie {
+        let connection_ip = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(addr)| addr.ip());
+        let client_ip =
+            trakkt_auth::client_ip::resolve_client_ip(req.headers(), &state.config, connection_ip);
         let device = trakkt_auth::token_service::DeviceInfo {
             user_agent: req.headers().get("user-agent").and_then(|v| v.to_str().ok()).map(|s| s.to_string()),
-            ip_address: Some("unknown".to_string()),
+            ip_address: Some(client_ip),
             country_code: None,
             oauth_client_id: None,
         };

@@ -142,9 +142,17 @@ impl AuthFlowContext {
         let headers: axum::http::HeaderMap = leptos_axum::extract()
             .await
             .map_err(|e| leptos::prelude::ServerFnError::new(format!("Failed to extract headers: {e}")))?;
+        let connection: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>> =
+            leptos_axum::extract().await.map_err(|e| {
+                leptos::prelude::ServerFnError::new(format!(
+                    "Failed to extract connection info: {e}"
+                ))
+            })?;
+        let connection_ip =
+            connection.map(|axum::Extension(axum::extract::ConnectInfo(addr))| addr.ip());
         let kv = ctx.kv()?;
-        let ip = auth::extract_client_ip(&headers);
-        let device = auth::extract_device_info(&headers);
+        let ip = trakkt_auth::client_ip::resolve_client_ip(&headers, &ctx.config, connection_ip);
+        let device = auth::extract_device_info(&headers, ip.clone());
         Ok(Self { ctx, kv, ip, device })
     }
 }

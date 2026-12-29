@@ -36,6 +36,7 @@ These must be set in all modes except personal (which auto-generates defaults fo
 | `FRONTEND_URL` | Frontend URL for constructing callback and redirect URLs. | Value of `BASE_URL` |
 | `RUST_LOG` | Logging level filter (uses `tracing_subscriber` `EnvFilter` syntax). | `info` |
 | `TRUNK_DIST_DIR` | Path to the pre-built Leptos frontend assets directory. | (compiled-in default) |
+| `CLIENT_IP_HEADER` | HTTP header that carries the visitor's IP address. Leave it unset (not blank) to use `X-Real-IP`, then the first entry in `X-Forwarded-For`. When set, only this header is read; if it is missing or invalid, Trakkt uses the connection's address when available, otherwise `unknown`. Must be a valid HTTP header name; setting an invalid name or a blank value prevents the server from starting. Only name a header your reverse proxy always overwrites; otherwise visitors can fake their address. | (none -- `X-Real-IP`, then the first entry in `X-Forwarded-For`) |
 
 ## Cache
 
