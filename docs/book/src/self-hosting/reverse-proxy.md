@@ -59,6 +59,16 @@ server {
 | `proxy_set_header Connection "upgrade"` | Tells nginx to switch protocols |
 | `proxy_read_timeout 86400s` | Prevents nginx from closing idle WebSocket connections (default is 60s) |
 
+### Docker Compose
+
+If Trakkt runs in Docker Compose alongside nginx, replace the upstream address with the Docker service name:
+
+```nginx
+upstream trakkt {
+    server trakkt:8003;
+}
+```
+
 ## Client IP Header
 
 Trakkt records the visitor's address for sign-in rate limits and session records. By default it reads `X-Real-IP`, then the first entry in `X-Forwarded-For`. If your reverse proxy puts the visitor's address in a different header, set `CLIENT_IP_HEADER` to that header's name:
@@ -70,16 +80,6 @@ CLIENT_IP_HEADER=CF-Connecting-IP
 When `CLIENT_IP_HEADER` is set, Trakkt reads only that header and ignores `X-Real-IP` and `X-Forwarded-For`. If the header is missing or does not contain a valid IP address, Trakkt uses the connection's address when available, otherwise `unknown`. A header name that is not a valid HTTP header name stops the server at startup with an error naming `CLIENT_IP_HEADER`. Leave the variable unset rather than blank to keep the default behaviour.
 
 Only name a header that your reverse proxy always overwrites. If visitors can send the header through unchanged, they can fake their address.
-
-### Docker Compose
-
-If Trakkt runs in Docker Compose alongside nginx, replace the upstream address with the Docker service name:
-
-```nginx
-upstream trakkt {
-    server trakkt:8003;
-}
-```
 
 ## Caddy
 
