@@ -27,6 +27,7 @@ spec:
       labels:
         app: trakkt-docs
     spec:
+      automountServiceAccountToken: false
       containers:
         - name: trakkt-docs
           image: ghcr.io/kyomi-ai/trakkt-docs:latest
@@ -68,6 +69,8 @@ spec:
             capabilities:
               drop:
                 - ALL
+            seccompProfile:
+              type: RuntimeDefault
       volumes:
         - name: tmp
           emptyDir: {}
