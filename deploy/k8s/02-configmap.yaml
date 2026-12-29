@@ -18,6 +18,10 @@ data:
 
   # Server configuration
   port: "8003"
+  # Optional: header carrying the visitor's IP address. Leave this line out (not
+  # blank) to keep the default X-Real-IP, then first X-Forwarded-For. Only name
+  # a header your proxy always overwrites; otherwise visitors can fake their address.
+  # client-ip-header: "CF-Connecting-IP"
 
   # URLs
   base-url: "https://trakkt.app"

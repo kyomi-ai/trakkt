@@ -146,6 +146,12 @@ spec:
                 configMapKeyRef:
                   name: trakkt-config
                   key: frontend-url
+            - name: CLIENT_IP_HEADER
+              valueFrom:
+                configMapKeyRef:
+                  name: trakkt-config
+                  key: client-ip-header
+                  optional: true
             - name: WEBAUTHN_RP_ID
               valueFrom:
                 configMapKeyRef:
