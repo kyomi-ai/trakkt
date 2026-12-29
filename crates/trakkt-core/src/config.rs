@@ -4,6 +4,8 @@
 
 use std::env;
 
+use axum::http::HeaderName;
+
 /// Deployment mode for the Trakkt backend.
 ///
 /// Set via `TRAKKT_MODE` env var. Falls back to `SELF_HOSTED` for backward compat.
@@ -46,6 +48,12 @@ pub struct Config {
 
     /// Server listen port
     pub port: u16,
+
+    /// Header that carries the visitor's address, when the operator names one.
+    ///
+    /// `None` keeps the default `X-Real-IP` then first `X-Forwarded-For`
+    /// resolution.
+    pub client_ip_header: Option<HeaderName>,
 
     /// Self-hosted mode
     pub self_hosted: bool,
@@ -125,6 +133,8 @@ impl Config {
     ///
     /// Panics on missing required variables — fail fast at startup.
     pub fn from_env() -> Self {
+        let client_ip_header = client_ip_header_from_env();
+
         // Determine deployment mode.
         // TRAKKT_MODE takes precedence; fall back to SELF_HOSTED for backward compat.
         let mode = match env::var("TRAKKT_MODE").unwrap_or_default().to_lowercase().as_str() {
@@ -159,6 +169,7 @@ impl Config {
                 .unwrap_or_else(|_| "8003".into())
                 .parse()
                 .expect("PORT must be a valid u16"),
+            client_ip_header,
             self_hosted: mode.self_hosted(),
             mode,
             smtp_configured: env::var("SMTP_HOST").is_ok() && env::var("SMTP_USER").is_ok(),
@@ -238,6 +249,7 @@ impl Config {
             encryption_key: env::var("ENCRYPTION_KEY")
                 .unwrap_or_else(|_| TEST_ENCRYPTION_KEY_B64.into()),
             port: 0,
+            client_ip_header: None,
             self_hosted: false,
             mode: TrakktMode::Saas,
             smtp_configured: false,
@@ -280,4 +292,50 @@ impl Config {
 
 fn required_env(key: &str) -> String {
     env::var(key).unwrap_or_else(|_| panic!("{key} environment variable is required"))
+}
+
+fn client_ip_header_from_env() -> Option<HeaderName> {
+    match env::var("CLIENT_IP_HEADER") {
+        Err(env::VarError::NotPresent) => None,
+        Ok(value) => Some(parse_client_ip_header(&value)),
+        Err(env::VarError::NotUnicode(_)) => panic!(
+            "CLIENT_IP_HEADER must be a valid HTTP header name (for example X-Real-IP or CF-Connecting-IP), but its value is not valid UTF-8"
+        ),
+    }
+}
+
+fn parse_client_ip_header(value: &str) -> HeaderName {
+    HeaderName::from_bytes(value.as_bytes()).unwrap_or_else(|error| {
+        panic!(
+            "CLIENT_IP_HEADER must be a valid HTTP header name (for example X-Real-IP or CF-Connecting-IP), got {value:?}: {error}"
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_client_ip_header_names_parse_case_insensitively() {
+        for name in ["X-Real-IP", "CF-Connecting-IP", "x-custom-ip"] {
+            let parsed = parse_client_ip_header(name);
+            assert_eq!(parsed.as_str(), name.to_ascii_lowercase());
+        }
+    }
+
+    #[test]
+    fn invalid_and_empty_client_ip_header_names_name_the_setting() {
+        for value in ["", "not a header", "bad:header"] {
+            let panic = std::panic::catch_unwind(|| parse_client_ip_header(value))
+                .expect_err("an invalid CLIENT_IP_HEADER must panic");
+            let message = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .unwrap_or("panic message was not a string");
+            assert!(message.contains("CLIENT_IP_HEADER"), "{message}");
+            assert!(message.contains(&format!("{value:?}")), "{message}");
+            assert!(message.contains("valid HTTP header name"), "{message}");
+        }
+    }
 }

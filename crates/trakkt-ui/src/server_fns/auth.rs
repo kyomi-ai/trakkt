@@ -924,56 +924,16 @@ fn set_session_cookies(sess: &trakkt_auth::session::AuthenticatedSession) {
     }
 }
 
-/// Extract the client IP from request headers.
-///
-/// Mirrors `apps/server/src/helpers.rs::extract_client_ip` — checks
-/// `X-Real-IP`, then `X-Forwarded-For`, falling back to `"unknown"`.
-///
-/// Note: The canonical `extract_client_ip` in `helpers.rs` also accepts a
-/// `peer_addr: Option<SocketAddr>` for TCP peer fallback. That parameter is
-/// not available in Leptos server functions without additional extractor setup.
-/// In production (behind nginx), `X-Real-IP` is always set, so this omission
-/// is safe. In local dev without a reverse proxy, rate limiting will key all
-/// requests to `"unknown"`.
+/// Extract device info from request headers and the resolved client IP.
 #[cfg(feature = "ssr")]
-pub(crate) fn extract_client_ip(headers: &axum::http::HeaderMap) -> String {
-    use std::net::IpAddr;
-
-    // 1. X-Real-IP — trustworthy: set by nginx from TCP peer ($remote_addr).
-    if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
-        let ip = real_ip.trim();
-        if !ip.is_empty() && ip.parse::<IpAddr>().is_ok() {
-            return ip.to_string();
-        }
-    }
-
-    // 2. X-Forwarded-For — less reliable: nginx appends but doesn't replace,
-    //    so clients can inject fake first entries. Use first entry as fallback.
-    if let Some(xff) = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        && let Some(first_ip) = xff.split(',').next()
-    {
-        let ip = first_ip.trim();
-        if !ip.is_empty() && ip.parse::<IpAddr>().is_ok() {
-            return ip.to_string();
-        }
-    }
-
-    "unknown".to_string()
-}
-
-/// Extract device info from request headers.
-///
-/// Mirrors `apps/server/src/helpers.rs::extract_device_info`.
-#[cfg(feature = "ssr")]
-pub(crate) fn extract_device_info(headers: &axum::http::HeaderMap) -> trakkt_auth::token_service::DeviceInfo {
+pub(crate) fn extract_device_info(
+    headers: &axum::http::HeaderMap,
+    ip_address: String,
+) -> trakkt_auth::token_service::DeviceInfo {
     let user_agent = headers
         .get("user-agent")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
-
-    let ip_address = extract_client_ip(headers);
 
     let country_code = headers
         .get("cf-ipcountry")

@@ -16,9 +16,11 @@
 //! All token creation reuses `trakkt_auth::jwt`, `trakkt_auth::token_service`, and
 //! `trakkt_auth::redis_ops` — no credential logic is duplicated.
 
+use std::net::{IpAddr, SocketAddr};
+
 use axum::{
     Form, Json, Router,
-    extract::{Path, Query, State},
+    extract::{ConnectInfo, Extension, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -483,6 +485,7 @@ struct TokenResponse {
 /// `POST /api/v1/oauth/token` — OAuth 2.0 Token Endpoint.
 async fn oauth_token(
     State(state): State<AppState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Form(params): Form<TokenRequest>,
 ) -> Result<Json<TokenResponse>, OAuthError> {
@@ -492,16 +495,24 @@ async fn oauth_token(
         "OAuth token request"
     );
 
+    let connection_ip = connect_info.map(|Extension(ConnectInfo(addr))| addr.ip());
+
     // Validate client
     let client = lookup_active_client(&state, &params.client_id)
         .await
         .map_err(|e| e.into_response())?;
 
     match params.grant_type.as_str() {
-        "authorization_code" => handle_authorization_code(&state, &headers, &params, &client.name)
-            .await
-            .map(Json)
-            .map_err(|e| OAuthError::from(e.into_response())),
+        "authorization_code" => handle_authorization_code(
+            &state,
+            &headers,
+            &params,
+            &client.name,
+            connection_ip,
+        )
+        .await
+        .map(Json)
+        .map_err(|e| OAuthError::from(e.into_response())),
         "refresh_token" => handle_refresh_token(&state, &headers, &params, &client.name)
             .await
             .map(Json)
@@ -521,6 +532,7 @@ async fn handle_authorization_code(
     headers: &HeaderMap,
     params: &TokenRequest,
     client_name: &str,
+    connection_ip: Option<IpAddr>,
 ) -> Result<TokenResponse, (StatusCode, Json<serde_json::Value>)> {
     let code = params.code.as_deref().ok_or_else(|| {
         (
@@ -619,7 +631,12 @@ async fn handle_authorization_code(
     let raw_refresh = jwt::create_refresh_token();
     let token_hash = token_service::hash_refresh_token(&raw_refresh);
     let expires_at = Utc::now() + Duration::days(jwt_config.refresh_token_expire_days);
-    let device_info = extract_device_info(headers, Some(&params.client_id));
+    let device_info = extract_device_info(
+        headers,
+        Some(&params.client_id),
+        &state.config,
+        connection_ip,
+    );
     let family_id = token_service::generate_family_id();
 
     token_service::store_refresh_token(
@@ -977,23 +994,15 @@ fn validate_redirect_uri(
 fn extract_device_info(
     headers: &HeaderMap,
     oauth_client_id: Option<&str>,
+    config: &Config,
+    connection_ip: Option<IpAddr>,
 ) -> token_service::DeviceInfo {
     let user_agent = headers
         .get("user-agent")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
-    let ip_address = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|xff| xff.split(',').next())
-        .map(|s| s.trim().to_string())
-        .or_else(|| {
-            headers
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_string())
-        });
+    let ip_address = trakkt_auth::client_ip::resolve_client_ip(headers, config, connection_ip);
 
     let country_code = headers
         .get("cf-ipcountry")
@@ -1003,7 +1012,7 @@ fn extract_device_info(
 
     token_service::DeviceInfo {
         user_agent,
-        ip_address,
+        ip_address: Some(ip_address),
         country_code,
         oauth_client_id: oauth_client_id.map(|s| s.to_string()),
     }

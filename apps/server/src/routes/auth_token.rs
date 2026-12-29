@@ -13,8 +13,10 @@
 //! which requires a real HTTP handler — Leptos server functions cannot set
 //! arbitrary response headers.
 
+use std::net::SocketAddr;
+
 use axum::{
-    extract::State,
+    extract::{ConnectInfo, Extension, State},
     http::HeaderMap,
     response::IntoResponse,
     routing::post,
@@ -36,6 +38,7 @@ pub fn routes() -> Router<AppState> {
 
 async fn refresh_token(
     State(state): State<AppState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, trakkt_core::Error> {
     // Get refresh token from cookie
@@ -46,15 +49,19 @@ async fn refresh_token(
     .ok_or_else(|| trakkt_core::Error::Unauthorized("No refresh token provided".into()))?
     .to_string();
 
+    let connection_ip = connect_info.map(|Extension(ConnectInfo(addr))| addr.ip());
+    let client_ip =
+        trakkt_auth::client_ip::resolve_client_ip(&headers, &state.config, connection_ip);
+
     // Rate limit check
     let device = trakkt_auth::token_service::DeviceInfo {
         user_agent: headers.get("user-agent").and_then(|v| v.to_str().ok()).map(|s| s.to_string()),
-        ip_address: headers.get("x-real-ip").and_then(|v| v.to_str().ok()).map(|s| s.to_string()),
+        ip_address: Some(client_ip.clone()),
         country_code: None,
         oauth_client_id: None,
     };
-    let ip = device.ip_address.as_deref().unwrap_or("0.0.0.0");
-    let rate_result = rate_limiter::check_rate_limit(&state.kv, ip, "refresh", None).await?;
+    let rate_result =
+        rate_limiter::check_rate_limit(&state.kv, &client_ip, "refresh", None).await?;
     if !rate_result.allowed {
         return Err(trakkt_core::Error::TooManyRequests(
             format!("Rate limited. Try again in {} seconds", rate_result.retry_after_secs),
