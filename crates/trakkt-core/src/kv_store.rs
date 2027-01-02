@@ -64,8 +64,15 @@ pub trait KVStore: Send + Sync {
 
     /// INCR — atomically increment the integer value stored at key.
     ///
-    /// Creates the key with value `1` if it is absent or expired.
-    fn incr<'store, 'key, 'future>(&'store self, key: &'key str) -> KVFuture<'future, i64>
+    /// Creates the key with value `1` if it is absent or expired, expiring
+    /// `ttl_secs` later; incrementing it leaves that expiry alone. Creating the
+    /// counter and giving it its expiry are one step, so a counter never exists
+    /// without one.
+    fn incr<'store, 'key, 'future>(
+        &'store self,
+        key: &'key str,
+        ttl_secs: u64,
+    ) -> KVFuture<'future, i64>
     where
         'store: 'future,
         'key: 'future,

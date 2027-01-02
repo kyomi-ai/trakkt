@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Sign-in while Redis is away.
+//! Sign-in while Redis is away, and the sign-in limit counters.
 //!
 //! These tests stop and start a real Redis, so they are `#[ignore]`d. Run them
 //! against a throwaway container, one at a time (they share it):
@@ -95,4 +95,61 @@ async fn sign_in_is_refused_promptly_while_redis_is_down_and_works_afterwards() 
     // The first command after a restart may still find the failed reconnect.
     sign_in(&state).await;
     assert!(sign_in(&state).await, "sign-in did not come back");
+}
+
+#[tokio::test]
+#[ignore = "needs Redis at TEST_REDIS_URL"]
+async fn a_counter_on_redis_expires_a_window_after_its_first_increment() {
+    start_redis().await;
+    let kv = kv_at(&redis_url()).await;
+    kv.del("test:window").await.expect("start without a counter");
+    assert_eq!(kv.incr("test:window", 2).await.expect("first increment"), 1);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(kv.incr("test:window", 2).await.expect("second increment"), 2);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    // 2.4s after the first increment: the second did not move the window.
+    assert_eq!(kv.incr("test:window", 2).await.expect("a new window"), 1);
+}
+
+/// A counter without an expiry would keep its address locked out for good.
+#[tokio::test]
+#[ignore = "needs Redis at TEST_REDIS_URL"]
+async fn a_sign_in_counter_never_exists_without_its_expiry() {
+    start_redis().await;
+    let url = redis_url();
+    let mut admin = redis::Client::open(url.as_str())
+        .expect("redis URL")
+        .get_multiplexed_async_connection()
+        .await
+        .expect("connect to Redis");
+    // A user for whom setting an expiry on an existing key fails, which is what
+    // losing Redis between the count and the expiry does.
+    redis::cmd("ACL")
+        .arg(&["SETUSER", "no-expire", "on", ">pw", "~*", "+@all", "-expire"])
+        .query_async::<()>(&mut admin)
+        .await
+        .expect("create the user");
+    let key = trakkt_core::constants::get()
+        .redis
+        .key_prefixes
+        .rate_limit_ip
+        .replace("{ip}", "198.51.100.7")
+        .replace("{endpoint}", "login");
+    let _ = redis::cmd("DEL")
+        .arg(&key)
+        .query_async::<i64>(&mut admin)
+        .await
+        .expect("start without a counter");
+
+    let kv = kv_at(&url.replace("redis://", "redis://no-expire:pw@")).await;
+    let _ = trakkt_auth::rate_limiter::check_rate_limit(&kv, "198.51.100.7", "login", None).await;
+
+    let ttl: i64 = redis::cmd("TTL")
+        .arg(&key)
+        .query_async(&mut admin)
+        .await
+        .expect("TTL");
+    // -2 is no key at all, which locks nobody out either.
+    assert_ne!(ttl, -1, "the counter has no expiry");
+    assert_ne!(ttl, -2, "nothing was counted");
 }

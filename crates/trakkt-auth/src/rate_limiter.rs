@@ -99,7 +99,7 @@ pub async fn check_rate_limit(
     Ok(ip_result)
 }
 
-/// Fixed-window counter using INCR + EXPIRE.
+/// Fixed-window counter.
 ///
 /// On the first increment the TTL is set to establish the window boundary.
 /// Subsequent increments within the same window do not reset the TTL.
@@ -108,11 +108,7 @@ async fn check_bucket(
     key: &str,
     config: &BucketConfig,
 ) -> trakkt_core::Result<RateLimitResult> {
-    let count = kv.incr(key).await?;
-    // Only set TTL on first increment to avoid resetting the window on every call.
-    if count == 1 {
-        kv.expire(key, config.window_secs).await?;
-    }
+    let count = kv.incr(key, config.window_secs).await?;
 
     let allowed = count <= config.capacity as i64;
     let remaining = (config.capacity as i64 - count).max(0) as u32;

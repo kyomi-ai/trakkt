@@ -70,11 +70,25 @@ impl KVStore for RedisKVStore {
             .map_err(|e| crate::Error::Internal(format!("redis error: {e}")))
     }
 
-    async fn incr(&self, key: &str) -> crate::Result<i64> {
+    async fn incr(&self, key: &str, ttl_secs: u64) -> crate::Result<i64> {
         let mut conn = self.conn.clone();
-        conn.incr(key, 1_i64)
+        // MULTI/EXEC. `SET .. NX` creates the counter with its expiry and does
+        // nothing to one that already exists.
+        let (count,): (i64,) = redis::pipe()
+            .atomic()
+            .cmd("SET")
+            .arg(key)
+            .arg(0)
+            .arg("EX")
+            .arg(ttl_secs)
+            .arg("NX")
+            .ignore()
+            .cmd("INCR")
+            .arg(key)
+            .query_async(&mut conn)
             .await
-            .map_err(|e| crate::Error::Internal(format!("redis error: {e}")))
+            .map_err(|e| crate::Error::Internal(format!("redis error: {e}")))?;
+        Ok(count)
     }
 
     async fn expire(&self, key: &str, ttl_secs: u64) -> crate::Result<()> {

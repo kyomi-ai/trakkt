@@ -393,8 +393,8 @@ impl KVStore for Lifetimes {
     async fn getdel(&self, key: &str) -> trakkt_core::Result<Option<String>> {
         self.inner.getdel(key).await
     }
-    async fn incr(&self, key: &str) -> trakkt_core::Result<i64> {
-        self.inner.incr(key).await
+    async fn incr(&self, key: &str, ttl: u64) -> trakkt_core::Result<i64> {
+        self.inner.incr(key, ttl).await
     }
     async fn expire(&self, key: &str, ttl: u64) -> trakkt_core::Result<()> {
         self.inner.expire(key, ttl).await
