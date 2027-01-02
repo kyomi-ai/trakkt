@@ -64,8 +64,15 @@ pub trait KVStore: Send + Sync {
 
     /// INCR — atomically increment the integer value stored at key.
     ///
-    /// Creates the key with value `1` if it is absent or expired.
-    fn incr<'store, 'key, 'future>(&'store self, key: &'key str) -> KVFuture<'future, i64>
+    /// Creates the key with value `1` if it is absent or expired, expiring
+    /// `ttl_secs` later; incrementing it leaves that expiry alone. Creating the
+    /// counter and giving it its expiry are one step, so a counter never exists
+    /// without one.
+    fn incr<'store, 'key, 'future>(
+        &'store self,
+        key: &'key str,
+        ttl_secs: u64,
+    ) -> KVFuture<'future, i64>
     where
         'store: 'future,
         'key: 'future,
@@ -186,22 +193,20 @@ pub async fn kv_peek_json<T: serde::de::DeserializeOwned>(
     }
 }
 
-/// Create the appropriate [`KVPool`] based on the optional Redis URL.
+/// Create the appropriate [`KVPool`] for the optional Redis connection.
 ///
-/// - `Some(url)` → [`crate::kv_store_redis::RedisKVStore`] (connects to Redis)
+/// - `Some(conn)` → [`crate::kv_store_redis::RedisKVStore`]
 /// - `None` → [`crate::kv_store_memory::InMemoryKVStore`] with a 30-second
 ///   background expiry sweep
-pub async fn create_kv_store(redis_url: Option<&str>) -> crate::Result<KVPool> {
-    match redis_url {
-        Some(url) => {
+pub fn create_kv_store(redis: Option<crate::RedisPool>) -> KVPool {
+    match redis {
+        Some(conn) => {
             tracing::info!("KVStore: using Redis backend");
-            let store = crate::kv_store_redis::RedisKVStore::new(url).await?;
-            Ok(Arc::new(store))
+            Arc::new(crate::kv_store_redis::RedisKVStore::new(conn))
         }
         None => {
             tracing::info!("KVStore: using in-memory backend (no Redis URL configured)");
-            let pool = crate::kv_store_memory::InMemoryKVStore::new_pool();
-            Ok(pool)
+            crate::kv_store_memory::InMemoryKVStore::new_pool()
         }
     }
 }

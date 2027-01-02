@@ -78,6 +78,9 @@ async fn a_decision_is_answered_once_in_memory() {
 async fn a_decision_is_answered_once_on_redis() {
     let url = std::env::var("TEST_REDIS_URL").expect("TEST_REDIS_URL names a throwaway Redis");
     let mut state = state().await;
-    state.kv = create_kv_store(Some(&url)).await.expect("connect to Redis");
+    let pool = trakkt_core::redis::create_pool(&url)
+        .await
+        .expect("connect to Redis");
+    state.kv = create_kv_store(Some(pool));
     answers_once(&state).await;
 }

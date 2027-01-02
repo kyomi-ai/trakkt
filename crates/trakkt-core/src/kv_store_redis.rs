@@ -2,8 +2,8 @@
 
 //! Redis-backed KVStore implementation.
 //!
-//! Wraps `redis::aio::ConnectionManager` (aliased as [`crate::RedisPool`])
-//! which automatically reconnects on failures and is cheaply cloneable.
+//! Runs over [`crate::RedisPool`], which connects when a command needs it and
+//! is cheaply cloneable.
 
 use redis::AsyncCommands;
 
@@ -16,10 +16,12 @@ pub struct RedisKVStore {
 }
 
 impl RedisKVStore {
-    /// Connect to Redis at `redis_url` and return a ready store.
-    pub async fn new(redis_url: &str) -> crate::Result<Self> {
-        let conn = crate::redis::create_pool(redis_url).await?;
-        Ok(Self { conn })
+    /// A store over `conn`, which comes from [`crate::redis::create_pool`].
+    ///
+    /// No command is repeated here when it fails: `INCR` and `GETDEL` are not
+    /// safe to issue twice.
+    pub fn new(conn: RedisPool) -> Self {
+        Self { conn }
     }
 }
 
@@ -68,11 +70,25 @@ impl KVStore for RedisKVStore {
             .map_err(|e| crate::Error::Internal(format!("redis error: {e}")))
     }
 
-    async fn incr(&self, key: &str) -> crate::Result<i64> {
+    async fn incr(&self, key: &str, ttl_secs: u64) -> crate::Result<i64> {
         let mut conn = self.conn.clone();
-        conn.incr(key, 1_i64)
+        // MULTI/EXEC. `SET .. NX` creates the counter with its expiry and does
+        // nothing to one that already exists.
+        let (count,): (i64,) = redis::pipe()
+            .atomic()
+            .cmd("SET")
+            .arg(key)
+            .arg(0)
+            .arg("EX")
+            .arg(ttl_secs)
+            .arg("NX")
+            .ignore()
+            .cmd("INCR")
+            .arg(key)
+            .query_async(&mut conn)
             .await
-            .map_err(|e| crate::Error::Internal(format!("redis error: {e}")))
+            .map_err(|e| crate::Error::Internal(format!("redis error: {e}")))?;
+        Ok(count)
     }
 
     async fn expire(&self, key: &str, ttl_secs: u64) -> crate::Result<()> {

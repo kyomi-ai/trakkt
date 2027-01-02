@@ -36,25 +36,21 @@ async fn serve() {
             .expect("failed to auto-provision personal mode");
     }
 
-    // KVStore
+    // One Redis connection, shared by the KV store and live-update publishing.
     let redis_url = config.redis_url.clone();
-    let kv = trakkt_core::create_kv_store(redis_url.as_deref())
-        .await
-        .expect("failed to initialise KV store");
-
-    // Raw Redis pool (optional)
     let redis: Option<trakkt_core::RedisPool> = if let Some(ref url) = redis_url {
-        match trakkt_core::redis::create_pool(url).await {
-            Ok(pool) => Some(pool),
-            Err(e) => {
-                tracing::error!(error = %e, "Failed to connect to Redis");
-                std::process::exit(1);
-            }
-        }
+        Some(
+            trakkt_core::redis::create_pool(url)
+                .await
+                .expect("failed to initialise KV store"),
+        )
     } else {
         tracing::info!("REDIS_URL not set — running in single-instance mode");
         None
     };
+
+    // KVStore
+    let kv = trakkt_core::create_kv_store(redis.clone());
 
     // WebAuthn
     let rp_origin = url::Url::parse(&config.frontend_url)

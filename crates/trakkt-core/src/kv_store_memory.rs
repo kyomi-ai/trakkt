@@ -129,32 +129,21 @@ impl KVStore for InMemoryKVStore {
         }
     }
 
-    async fn incr(&self, key: &str) -> crate::Result<i64> {
+    async fn incr(&self, key: &str, ttl_secs: u64) -> crate::Result<i64> {
         let mut data = self.data.write().await;
 
-        let (current, existing_ttl) = match data.get(key) {
+        let (current, expires_at) = match data.get(key) {
             Some(entry) if !entry.is_expired() => {
-                let n: i64 = entry.value.parse().unwrap_or(0);
-                (n, entry.expires_at)
+                (entry.value.parse().unwrap_or(0), entry.expires_at)
             }
-            _ => (0, None),
+            _ => (0_i64, Some(Instant::now() + Duration::from_secs(ttl_secs))),
         };
 
         let next = current + 1;
-
-        // Preserve the existing TTL (expressed as remaining seconds from now)
-        // so that `incr` doesn't inadvertently extend or reset expiry.
-        let ttl_secs = existing_ttl.map(|t| {
-            let remaining = t.saturating_duration_since(Instant::now());
-            remaining.as_secs().max(1) // at least 1s so the entry is useful
-        });
-
-        let mut entry = Entry::new(next.to_string(), ttl_secs);
-        // Restore the original `expires_at` exactly (avoid rounding from
-        // Duration → secs → Duration conversion).
-        entry.expires_at = existing_ttl;
-
+        let mut entry = Entry::new(next.to_string(), None);
+        entry.expires_at = expires_at;
         data.insert(key.to_string(), entry);
+
         Ok(next)
     }
 
@@ -268,9 +257,20 @@ mod tests {
     #[tokio::test]
     async fn incr_creates_and_increments() {
         let s = store().await;
-        assert_eq!(s.incr("counter").await.expect("incr creating a counter at 1"), 1);
-        assert_eq!(s.incr("counter").await.expect("incr raising the counter to 2"), 2);
-        assert_eq!(s.incr("counter").await.expect("incr raising the counter to 3"), 3);
+        assert_eq!(s.incr("counter", 60).await.expect("incr creating a counter at 1"), 1);
+        assert_eq!(s.incr("counter", 60).await.expect("incr raising the counter to 2"), 2);
+        assert_eq!(s.incr("counter", 60).await.expect("incr raising the counter to 3"), 3);
+    }
+
+    #[tokio::test]
+    async fn a_counter_expires_a_window_after_its_first_increment() {
+        let s = store().await;
+        assert_eq!(s.incr("window", 1).await.expect("first increment"), 1);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(s.incr("window", 1).await.expect("second increment"), 2);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        // 1.2s after the first increment: the second did not move the window.
+        assert_eq!(s.incr("window", 1).await.expect("a new window"), 1);
     }
 
     #[tokio::test]

@@ -9,7 +9,9 @@
 //!   PUBLISH/SUBSCRIBE on `ws:user:{user_id}`. Each user with at least one local
 //!   connection has a background Redis subscriber. Subscriber delivers incoming
 //!   messages to all local WS connections for that user. When the last connection
-//!   for a user closes, the subscriber is cancelled.
+//!   for a user closes, the subscriber is cancelled. Until then it never gives
+//!   up: after losing Redis it subscribes again and closes the user's
+//!   connections, so that each client reconnects and asks for what it missed.
 //! - **Single-instance** (`REDIS_URL` absent): Messages are delivered directly
 //!   to local connections — no pub/sub overhead, no external dependency.
 
@@ -17,11 +19,13 @@ use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use dashmap::DashMap;
 use futures_util::StreamExt;
+use trakkt_core::redis::ATTEMPT_TIMEOUT;
 use trakkt_core::{DbPool, RedisPool, WebSocketMessage};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
 
 /// Maximum number of WebSocket connections allowed per user.
@@ -33,6 +37,12 @@ const MAX_CONNECTIONS_PER_USER: usize = 10;
 /// keeping up; its connection is terminated rather than served a message with
 /// a hole in it (see [`WebSocketManager::deliver_to_local_user`]).
 const WS_CHANNEL_CAPACITY: usize = 1024;
+
+/// Wait before the first retry of a failed or lost subscription.
+const SUBSCRIBE_RETRY_MIN: Duration = Duration::from_millis(250);
+
+/// Longest wait between two subscription attempts.
+const SUBSCRIBE_RETRY_MAX: Duration = Duration::from_secs(5);
 
 /// Sender half of an mpsc channel — the WS endpoint writes received
 /// `axum::extract::ws::Message` items to this.
@@ -132,6 +142,36 @@ pub struct ConnectionHandle {
     /// bootstrap or delta stream it writes to `tx`, or that stream's own
     /// backpressure will get the connection killed.
     pub catching_up: CatchUpFlag,
+    /// The caller must await this before reading anything the client will rely
+    /// on to be complete; see [`FirstSubscribe`].
+    pub first_subscribe: FirstSubscribe,
+}
+
+/// Lets a connection wait until its user's listener has tried to subscribe.
+///
+/// A catch-up read made before `SUBSCRIBE` is acknowledged can miss a change
+/// published in between: too late for the read, too early for the listener.
+/// Waiting closes that gap. The wait ends once the first attempt has finished,
+/// whether or not it succeeded: with Redis down the client is served from the
+/// database, and the listener closes the connection once it does subscribe.
+pub struct FirstSubscribe(Option<watch::Receiver<bool>>);
+
+impl FirstSubscribe {
+    /// Returns at once without Redis, or once an attempt has already finished.
+    pub async fn finished(self) {
+        if let Some(mut attempted) = self.0 {
+            // An error means the listener was cancelled, which happens only
+            // when the user's last connection has gone: nothing left to wait for.
+            let _ = attempted.wait_for(|finished| *finished).await;
+        }
+    }
+}
+
+/// One user's Redis listener task.
+struct Subscriber {
+    task: JoinHandle<()>,
+    /// Becomes `true` when the first subscribe attempt has finished.
+    attempted: watch::Receiver<bool>,
 }
 
 /// Redis pub/sub channel prefix for user messages.
@@ -141,11 +181,12 @@ const REDIS_CHANNEL_PREFIX: &str = "ws:user:";
 struct Inner {
     /// Local WS connections per user_id.
     connections: DashMap<String, HashSet<TrackedConnection>>,
-    /// Active Redis subscriber tasks per user_id.
-    subscribers: DashMap<String, JoinHandle<()>>,
+    /// Redis subscriber per user_id, present exactly while the user has an
+    /// entry in `connections`. Lock order: `connections`, then `subscribers`.
+    subscribers: DashMap<String, Subscriber>,
     /// `Some` = multi-replica mode (Redis pub/sub enabled).
     /// `None` = single-instance mode (direct local delivery, no pub/sub).
-    /// Tuple is (ConnectionManager for PUBLISH, redis_url for subscriber connections).
+    /// Tuple is (shared connection for PUBLISH, redis_url for subscriber connections).
     redis: Option<(RedisPool, String)>,
     /// Database pool (for broadcast_to_workspace — queries workspace_users).
     db: DbPool,
@@ -173,11 +214,6 @@ impl WebSocketManager {
         }
     }
 
-    /// Get a clone of the Redis connection pool, if Redis is configured.
-    pub fn redis_pool(&self) -> Option<RedisPool> {
-        self.inner.redis.as_ref().map(|(pool, _)| pool.clone())
-    }
-
     /// Register a new WebSocket connection for a user.
     ///
     /// Returns a [`ConnectionHandle`] on success, or `Err` if the user has
@@ -187,12 +223,26 @@ impl WebSocketManager {
     ///
     /// Starts a Redis subscriber if this is the first connection for the user.
     pub fn connect(&self, user_id: &str) -> Result<ConnectionHandle, String> {
-        // Prune stale connections before checking the limit.
-        // A connection is stale when its mpsc sender is closed (the outbound
-        // task dropped the receiver — e.g., after a server restart killed the
-        // TCP socket). Without this, dead connections count toward the limit
-        // and block new connections indefinitely.
-        if let Some(mut conns) = self.inner.connections.get_mut(user_id) {
+        let conn_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel(WS_CHANNEL_CAPACITY);
+        let kill: KillSignal = Arc::new(Notify::new());
+        let catching_up: CatchUpFlag = Arc::new(AtomicBool::new(false));
+
+        // The entry stays locked until the connection is registered and has a
+        // listener, so that neither another `connect()` nor a `disconnect()`
+        // can come in between and start a second listener or cancel this one.
+        let attempted = {
+            let mut conns = self
+                .inner
+                .connections
+                .entry(user_id.to_string())
+                .or_default();
+
+            // Prune stale connections before checking the limit.
+            // A connection is stale when its mpsc sender is closed (the outbound
+            // task dropped the receiver — e.g., after a server restart killed the
+            // TCP socket). Without this, dead connections count toward the limit
+            // and block new connections indefinitely.
             let before = conns.len();
             conns.retain(|c| !c.sender.is_closed());
             let pruned = before - conns.len();
@@ -204,43 +254,34 @@ impl WebSocketManager {
                     "Pruned stale WebSocket connections"
                 );
             }
-        }
 
-        // Enforce per-user connection limit.
-        if let Some(conns) = self.inner.connections.get(user_id)
-            && conns.len() >= MAX_CONNECTIONS_PER_USER
-        {
-            tracing::warn!(
-                user_id,
-                limit = MAX_CONNECTIONS_PER_USER,
-                "WebSocket connection rejected: per-user limit reached"
-            );
-            return Err("per-user connection limit reached".into());
-        }
+            // Enforce per-user connection limit.
+            if conns.len() >= MAX_CONNECTIONS_PER_USER {
+                tracing::warn!(
+                    user_id,
+                    limit = MAX_CONNECTIONS_PER_USER,
+                    "WebSocket connection rejected: per-user limit reached"
+                );
+                return Err("per-user connection limit reached".into());
+            }
 
-        let conn_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel(WS_CHANNEL_CAPACITY);
-        let kill: KillSignal = Arc::new(Notify::new());
-        let catching_up: CatchUpFlag = Arc::new(AtomicBool::new(false));
+            conns.insert(TrackedConnection {
+                id: conn_id,
+                sender: tx.clone(),
+                kill: Arc::clone(&kill),
+                catching_up: Arc::clone(&catching_up),
+            });
 
-        let conn = TrackedConnection {
-            id: conn_id,
-            sender: tx.clone(),
-            kill: Arc::clone(&kill),
-            catching_up: Arc::clone(&catching_up),
+            // Start a Redis subscriber if the user has none (multi-replica mode only).
+            self.inner.redis.as_ref().map(|(_, redis_url)| {
+                self.inner
+                    .subscribers
+                    .entry(user_id.to_string())
+                    .or_insert_with(|| self.start_redis_subscriber(user_id, redis_url))
+                    .attempted
+                    .clone()
+            })
         };
-
-        // Add to local connections.
-        self.inner
-            .connections
-            .entry(user_id.to_string())
-            .or_default()
-            .insert(conn);
-
-        // Start Redis subscriber if first connection for this user (multi-replica mode only).
-        if self.inner.redis.is_some() && !self.inner.subscribers.contains_key(user_id) {
-            self.start_redis_subscriber(user_id);
-        }
 
         // Send heartbeat immediately (directly, not via Redis).
         let heartbeat = WebSocketMessage::new(trakkt_core::MessageType::Heartbeat);
@@ -254,6 +295,7 @@ impl WebSocketManager {
             tx,
             kill,
             catching_up,
+            first_subscribe: FirstSubscribe(attempted),
         })
     }
 
@@ -261,9 +303,9 @@ impl WebSocketManager {
     ///
     /// If this was the last connection for the user, cancels the Redis subscriber.
     ///
-    /// Uses `remove_if` to atomically check emptiness and remove, preventing a
-    /// TOCTOU race where `connect()` could add a new connection between the
-    /// retain and the removal.
+    /// The subscriber is cancelled inside `remove_if`, while the user's entry is
+    /// still locked, so `connect()` cannot register a connection that then loses
+    /// its listener.
     pub fn disconnect(&self, user_id: &str, connection_id: u64) {
         // Step 1: Remove the specific connection (holds shard write lock during get_mut).
         if let Some(mut conns) = self.inner.connections.get_mut(user_id) {
@@ -271,43 +313,45 @@ impl WebSocketManager {
         }
 
         // Step 2: Atomically remove the entry only if still empty.
-        // remove_if holds the shard lock while checking the predicate, so if
-        // connect() inserted a new connection between step 1 and step 2, the
-        // set won't be empty and this is a no-op.
-        let removed_last = self
-            .inner
-            .connections
-            .remove_if(user_id, |_, conns| conns.is_empty())
-            .is_some();
-
-        if removed_last && self.inner.redis.is_some()
-            && let Some((_, handle)) = self.inner.subscribers.remove(user_id)
-        {
-            handle.abort();
-        }
+        self.inner.connections.remove_if(user_id, |_, conns| {
+            let empty = conns.is_empty();
+            if empty && let Some((_, subscriber)) = self.inner.subscribers.remove(user_id) {
+                subscriber.task.abort();
+            }
+            empty
+        });
     }
 
     // ── Delivery (private) ────────────────────────────────────────────────
 
-    /// Route a pre-serialized JSON message to a user.
+    /// Route a pre-serialized JSON message to users.
     ///
     /// The caller doesn't know or care whether delivery uses Redis pub/sub
     /// (multi-pod) or direct local dispatch (single-instance). This is the
     /// single decision point for that routing.
-    async fn deliver(&self, user_id: &str, json: &str) {
+    async fn deliver(&self, user_ids: &[&str], json: &str) {
         if let Some((redis, _)) = &self.inner.redis {
-            let channel = format!("{REDIS_CHANNEL_PREFIX}{user_id}");
-            let mut conn = redis.clone();
-            if let Err(e) = redis::cmd("PUBLISH")
-                .arg(&channel)
-                .arg(json)
-                .query_async::<i64>(&mut conn)
-                .await
+            // One request for all of them: a request waits on this, and with
+            // Redis unreachable it must not wait once per recipient.
+            // If a repeat delivers a message twice, the client applies the
+            // change twice, which is harmless: sync actions are upserts and
+            // deletes.
+            let mut publish = redis::pipe();
+            for user_id in user_ids {
+                publish
+                    .cmd("PUBLISH")
+                    .arg(format!("{REDIS_CHANNEL_PREFIX}{user_id}"))
+                    .arg(json);
+            }
+            if !user_ids.is_empty()
+                && let Err(e) = redis.query_repeatable(&publish).await
             {
-                tracing::error!("Redis PUBLISH to {channel} failed: {e}");
+                tracing::error!("Redis PUBLISH to {} users failed: {e}", user_ids.len());
             }
         } else {
-            self.deliver_to_local_user(user_id, json);
+            for user_id in user_ids {
+                self.deliver_to_local_user(user_id, json);
+            }
         }
     }
 
@@ -322,12 +366,12 @@ impl WebSocketManager {
                 return;
             }
         };
-        self.deliver(user_id, &json).await;
+        self.deliver(&[user_id], &json).await;
     }
 
     /// Send a pre-serialized JSON string to a user.
     pub async fn send_to_user_raw(&self, user_id: &str, json: &str) {
-        self.deliver(user_id, json).await;
+        self.deliver(&[user_id], json).await;
     }
 
     /// Broadcast a message to all members of a workspace.
@@ -361,12 +405,12 @@ impl WebSocketManager {
             }
         };
 
-        for (member_user_id,) in members {
-            if exclude_user_id == Some(member_user_id.as_str()) {
-                continue;
-            }
-            self.deliver(&member_user_id, &json).await;
-        }
+        let recipients: Vec<&str> = members
+            .iter()
+            .map(|(member,)| member.as_str())
+            .filter(|member| exclude_user_id != Some(*member))
+            .collect();
+        self.deliver(&recipients, &json).await;
     }
 
     /// Broadcast a pre-serialized JSON string to all members of a workspace.
@@ -432,9 +476,8 @@ impl WebSocketManager {
                 }
             };
 
-        for (user_id,) in recipients {
-            self.deliver(&user_id, json).await;
-        }
+        let recipients: Vec<&str> = recipients.iter().map(|(user,)| user.as_str()).collect();
+        self.deliver(&recipients, json).await;
     }
 
     /// Get the count of local connections across all users on this pod.
@@ -446,66 +489,83 @@ impl WebSocketManager {
             .sum()
     }
 
-    /// Start a Redis subscriber for a user. Runs in a background tokio task.
+    /// Start a Redis subscriber for a user. Runs in a background tokio task
+    /// until [`Self::disconnect`] cancels it.
     ///
-    /// IMPORTANT: `ConnectionManager` (RedisPool) does NOT support SUBSCRIBE.
+    /// IMPORTANT: the shared connection (`RedisPool`) does NOT support SUBSCRIBE.
     /// We must create a fresh `redis::Client` for the subscriber connection.
-    ///
-    /// Only called when `self.inner.redis.is_some()`.
-    fn start_redis_subscriber(&self, user_id: &str) {
-        let (_, redis_url) = match &self.inner.redis {
-            Some(r) => r,
-            None => unreachable!("start_redis_subscriber called without Redis configured"),
-        };
-        let user_id_owned = user_id.to_string();
-        let channel = format!("{REDIS_CHANNEL_PREFIX}{user_id_owned}");
-        let redis_url = redis_url.clone();
+    fn start_redis_subscriber(&self, user_id: &str, redis_url: &str) -> Subscriber {
+        let user_id = user_id.to_string();
+        let channel = format!("{REDIS_CHANNEL_PREFIX}{user_id}");
+        let redis_url = redis_url.to_string();
         let manager = self.clone();
+        let (attempt_finished, attempted) = watch::channel(false);
 
-        let handle = tokio::spawn(async move {
-            let user_id = user_id_owned;
-            // Create a dedicated Redis connection for SUBSCRIBE.
-            let client = match redis::Client::open(redis_url.as_str()) {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::error!("Redis subscriber client creation failed for {user_id}: {e}");
-                    return;
-                }
-            };
+        let task = tokio::spawn(async move {
+            // Set once anything published to this user may have gone unheard.
+            let mut missed = false;
+            let mut retry_in = SUBSCRIBE_RETRY_MIN;
+            loop {
+                let attempt = tokio::time::timeout(
+                    // Bounds the subscribe too: sync waits for the first
+                    // attempt to finish (see `FirstSubscribe`).
+                    ATTEMPT_TIMEOUT,
+                    subscribe(&redis_url, &channel),
+                )
+                .await;
+                match attempt {
+                    Ok(Ok(mut pubsub)) => {
+                        // Only now that we are listening: a client told to
+                        // reconnect any earlier could catch up and still miss a
+                        // change made before the subscription took effect.
+                        if missed {
+                            manager.close_connections(&user_id);
+                        }
+                        attempt_finished.send_replace(true);
+                        retry_in = SUBSCRIBE_RETRY_MIN;
+                        tracing::debug!("Redis subscriber started for {user_id} on {channel}");
 
-            let mut pubsub = match client.get_async_pubsub().await {
-                Ok(ps) => ps,
-                Err(e) => {
-                    tracing::error!("Redis SUBSCRIBE connection failed for {user_id}: {e}");
-                    return;
-                }
-            };
-
-            if let Err(e) = pubsub.subscribe(&channel).await {
-                tracing::error!("Redis SUBSCRIBE to {channel} failed: {e}");
-                return;
-            }
-
-            tracing::debug!("Redis subscriber started for {user_id} on {channel}");
-
-            let mut stream = pubsub.on_message();
-
-            while let Some(msg) = stream.next().await {
-                let payload: String = match msg.get_payload() {
-                    Ok(p) => p,
-                    Err(e) => {
-                        tracing::warn!("Bad Redis pub/sub payload for {user_id}: {e}");
-                        continue;
+                        let mut stream = pubsub.on_message();
+                        while let Some(msg) = stream.next().await {
+                            let payload: String = match msg.get_payload() {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    tracing::warn!("Bad Redis pub/sub payload for {user_id}: {e}");
+                                    continue;
+                                }
+                            };
+                            manager.deliver_to_local_user(&user_id, &payload);
+                        }
+                        tracing::warn!("Redis subscription to {channel} was lost");
                     }
-                };
-
-                manager.deliver_to_local_user(&user_id, &payload);
+                    Ok(Err(e)) => tracing::error!("Redis SUBSCRIBE to {channel} failed: {e}"),
+                    Err(_) => tracing::error!("Redis SUBSCRIBE to {channel} timed out"),
+                }
+                missed = true;
+                attempt_finished.send_replace(true);
+                tokio::time::sleep(retry_in).await;
+                retry_in = (retry_in * 2).min(SUBSCRIBE_RETRY_MAX);
             }
-
-            tracing::debug!("Redis subscriber ended for {user_id}");
         });
 
-        self.inner.subscribers.insert(user_id.to_string(), handle);
+        Subscriber { task, attempted }
+    }
+
+    /// Close every local connection of a user. Each client reconnects and asks
+    /// for everything after its sync cursor, which is how it receives changes
+    /// that were published while nobody was listening.
+    fn close_connections(&self, user_id: &str) {
+        if let Some(mut conns) = self.inner.connections.get_mut(user_id) {
+            tracing::info!(
+                user_id,
+                connections = conns.len(),
+                "Closing WebSocket connections so that they catch up on missed changes"
+            );
+            for conn in conns.drain() {
+                // `notify_one` leaves a permit behind; see `deliver_to_local_user`.
+                conn.kill.notify_one();
+            }
+        }
     }
 
     /// Deliver a JSON-encoded message to all local WebSocket connections for a user.
@@ -577,6 +637,13 @@ impl WebSocketManager {
             conns.retain(|c| !stale_ids.contains(&c.id));
         }
     }
+}
+
+/// Open a dedicated Redis connection subscribed to `channel`.
+async fn subscribe(redis_url: &str, channel: &str) -> redis::RedisResult<redis::aio::PubSub> {
+    let mut pubsub = redis::Client::open(redis_url)?.get_async_pubsub().await?;
+    pubsub.subscribe(channel).await?;
+    Ok(pubsub)
 }
 
 impl std::fmt::Debug for WebSocketManager {
