@@ -26,6 +26,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
+use trakkt_auth::jwt::TokenKind;
 use trakkt_auth::sync_log_service::{self, SyncAudience};
 use trakkt_auth::websocket::WebSocketManager;
 use trakkt_core::test_helpers::{seed_user, seed_workspace};
@@ -168,7 +169,14 @@ struct Tab {
 
 impl Tab {
     fn open(server: &Server) -> Self {
-        let token = common::access_token(&server.state, USER, WORKSPACE);
+        let token = trakkt_auth::jwt::create_access_token_str(
+            USER,
+            &server.state.config.jwt_secret,
+            60,
+            TokenKind::LiveConnection,
+            Default::default(),
+        )
+        .expect("mint a live connection token");
         let url = format!(
             "ws://{}/ws/{WORKSPACE}_{USER}?token={token}",
             server.address
