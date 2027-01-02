@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use dashmap::DashMap;
 use futures_util::StreamExt;
-use trakkt_core::redis::LIVE_CONNECT_TIMEOUT;
+use trakkt_core::redis::ATTEMPT_TIMEOUT;
 use trakkt_core::{DbPool, RedisPool, WebSocketMessage};
 use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
@@ -186,8 +186,7 @@ struct Inner {
     subscribers: DashMap<String, Subscriber>,
     /// `Some` = multi-replica mode (Redis pub/sub enabled).
     /// `None` = single-instance mode (direct local delivery, no pub/sub).
-    /// Tuple is (ConnectionManager for PUBLISH, redis_url for subscriber
-    /// connections). The former comes from `trakkt_core::redis::create_publisher`.
+    /// Tuple is (ConnectionManager for PUBLISH, redis_url for subscriber connections).
     redis: Option<(RedisPool, String)>,
     /// Database pool (for broadcast_to_workspace — queries workspace_users).
     db: DbPool,
@@ -506,7 +505,7 @@ impl WebSocketManager {
                 let attempt = tokio::time::timeout(
                     // Bounds the subscribe too: sync waits for the first
                     // attempt to finish (see `FirstSubscribe`).
-                    LIVE_CONNECT_TIMEOUT,
+                    ATTEMPT_TIMEOUT,
                     subscribe(&redis_url, &channel),
                 )
                 .await;

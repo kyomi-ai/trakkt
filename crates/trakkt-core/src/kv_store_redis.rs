@@ -16,10 +16,12 @@ pub struct RedisKVStore {
 }
 
 impl RedisKVStore {
-    /// Connect to Redis at `redis_url` and return a ready store.
-    pub async fn new(redis_url: &str) -> crate::Result<Self> {
-        let conn = crate::redis::create_pool(redis_url).await?;
-        Ok(Self { conn })
+    /// A store over `conn`, which comes from [`crate::redis::create_pool`].
+    ///
+    /// No command is repeated here when it fails: `INCR` and `GETDEL` are not
+    /// safe to issue twice.
+    pub fn new(conn: RedisPool) -> Self {
+        Self { conn }
     }
 }
 

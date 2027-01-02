@@ -36,25 +36,21 @@ async fn serve() {
             .expect("failed to auto-provision personal mode");
     }
 
-    // KVStore
+    // One Redis connection, shared by the KV store and live-update publishing.
     let redis_url = config.redis_url.clone();
-    let kv = trakkt_core::create_kv_store(redis_url.as_deref())
-        .await
-        .expect("failed to initialise KV store");
-
-    // Raw Redis pool (optional)
     let redis: Option<trakkt_core::RedisPool> = if let Some(ref url) = redis_url {
-        match trakkt_core::redis::create_pool(url).await {
-            Ok(pool) => Some(pool),
-            Err(e) => {
-                tracing::error!(error = %e, "Failed to connect to Redis");
-                std::process::exit(1);
-            }
-        }
+        Some(
+            trakkt_core::redis::create_pool(url)
+                .await
+                .expect("failed to initialise KV store"),
+        )
     } else {
         tracing::info!("REDIS_URL not set — running in single-instance mode");
         None
     };
+
+    // KVStore
+    let kv = trakkt_core::create_kv_store(redis.clone());
 
     // WebAuthn
     let rp_origin = url::Url::parse(&config.frontend_url)
@@ -86,18 +82,7 @@ async fn serve() {
     };
 
     // WebSocket manager
-    // Publishing live updates has a connection of its own, which does not hold a
-    // request while Redis is away. The pool above has already waited for Redis.
-    let ws_redis = match redis_url {
-        Some(url) => match trakkt_core::redis::create_publisher(&url).await {
-            Ok(publisher) => Some((publisher, url)),
-            Err(e) => {
-                tracing::error!(error = %e, "Failed to connect to Redis");
-                std::process::exit(1);
-            }
-        },
-        None => None,
-    };
+    let ws_redis = redis.as_ref().map(|pool| (pool.clone(), redis_url.clone().expect("redis pool implies url")));
     let ws_manager = trakkt_auth::websocket::WebSocketManager::new(ws_redis, db.clone());
 
     // Connect manager (terminal session relay)

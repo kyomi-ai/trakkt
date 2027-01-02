@@ -16,6 +16,7 @@
 //! ```
 
 pub mod common;
+mod redis_support;
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -26,6 +27,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
+use redis_support::{docker, eventually, redis_url, start_redis};
 use trakkt_auth::jwt::TokenKind;
 use trakkt_auth::sync_log_service::{self, SyncAudience};
 use trakkt_auth::websocket::WebSocketManager;
@@ -38,31 +40,6 @@ const WORKSPACE: &str = "ws-live";
 const CHANNEL: &str = "ws:user:usr_live";
 
 // ─── Redis ───────────────────────────────────────────────────────────────────
-
-fn redis_url() -> String {
-    std::env::var("TEST_REDIS_URL").expect("TEST_REDIS_URL names a throwaway Redis")
-}
-
-fn docker(action: &str) {
-    let container = std::env::var("TEST_REDIS_CONTAINER")
-        .expect("TEST_REDIS_CONTAINER names the container behind TEST_REDIS_URL");
-    let status = std::process::Command::new("docker")
-        .args([action, &container])
-        .stdout(std::process::Stdio::null())
-        .status()
-        .expect("run docker");
-    assert!(status.success(), "docker {action} {container} failed");
-}
-
-/// Start Redis and wait until it answers.
-async fn start_redis() {
-    docker("start");
-    let client = redis::Client::open(redis_url()).expect("redis URL");
-    eventually("Redis to answer", async || {
-        client.get_multiplexed_async_connection().await.is_ok()
-    })
-    .await;
-}
 
 /// How many connections are subscribed to the test user's channel.
 async fn listeners() -> i64 {
@@ -78,14 +55,6 @@ async fn listeners() -> i64 {
         .await
         .expect("PUBSUB NUMSUB");
     count
-}
-
-async fn eventually(what: &str, mut holds: impl AsyncFnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !holds().await {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
 }
 
 // ─── Server ──────────────────────────────────────────────────────────────────
@@ -105,7 +74,7 @@ async fn server_subscribing_at(subscribe_url: String) -> Server {
     seed_workspace(&state.db, WORKSPACE, USER)
         .await
         .expect("seed a workspace");
-    let pool = trakkt_core::redis::create_publisher(&redis_url())
+    let pool = trakkt_core::redis::create_pool(&redis_url())
         .await
         .expect("connect to Redis");
     state.ws_manager = WebSocketManager::new(Some((pool, subscribe_url)), state.db.clone());

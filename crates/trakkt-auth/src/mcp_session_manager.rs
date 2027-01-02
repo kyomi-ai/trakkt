@@ -293,9 +293,7 @@ mod tests {
     use trakkt_core::test_helpers::channel::recv_soon;
 
     async fn test_manager() -> MCPSessionManager {
-        let kv = trakkt_core::kv_store::create_kv_store(None)
-            .await
-            .expect("in-memory KV store should initialize");
+        let kv = trakkt_core::kv_store::create_kv_store(None);
         MCPSessionManager::new(kv)
     }
 

@@ -8,49 +8,42 @@ use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 
 /// Type alias for the Redis connection manager.
 ///
-/// `ConnectionManager` automatically reconnects on failure — no manual retry
-/// logic needed.  It is cheaply cloneable (internally Arc'd).
+/// `ConnectionManager` reconnects by itself: a command that finds the
+/// connection gone fails and starts one new attempt. It is cheaply cloneable
+/// (internally Arc'd).
 pub type RedisPool = ConnectionManager;
 
+/// Longest one attempt to connect to Redis may take.
+///
+/// A server that accepts the connection and never answers would otherwise hold
+/// the attempt, and the request waiting on it, open for good.
+pub const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Create a Redis connection manager from the given URL.
+///
+/// Waits for Redis first, with the crate's own schedule of retries, and fails if
+/// it never answers. The manager returned makes one attempt per reconnect, so
+/// its commands fail at once while Redis is away. Commands are issued while a
+/// request is being served, and with the crate's default of six retries, waiting
+/// up to a minute between them, one issued during an outage is held for several
+/// minutes, and can still be waiting well after Redis is back.
 pub async fn create_pool(redis_url: &str) -> crate::Result<RedisPool> {
     let client = redis::Client::open(redis_url)
         .map_err(|e| crate::Error::Internal(format!("invalid redis URL: {e}")))?;
+    let failed = |e| crate::Error::Internal(format!("redis connection failed: {e}"));
 
-    let manager = ConnectionManager::new(client)
+    // The patient wait, on a connection that is then dropped.
+    ConnectionManager::new(client.clone()).await.map_err(failed)?;
+
+    let config = ConnectionManagerConfig::new()
+        .set_number_of_retries(0)
+        .set_connection_timeout(ATTEMPT_TIMEOUT);
+    let manager = ConnectionManager::new_with_config(client, config)
         .await
-        .map_err(|e| crate::Error::Internal(format!("redis connection failed: {e}")))?;
+        .map_err(failed)?;
 
     tracing::info!("Redis connection manager ready");
     Ok(manager)
-}
-
-/// Longest one attempt to connect to Redis for live updates may take, both to
-/// publish and to subscribe.
-///
-/// A server that accepts the connection and never answers would otherwise hold
-/// the attempt open for good.
-pub const LIVE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// Create the connection manager that publishes live updates.
-///
-/// Publishing happens while a request is being served, so this manager makes one
-/// attempt per reconnect and fails its commands at once while Redis is away. With
-/// the crate's default of six retries, waiting up to a minute between them, a
-/// command issued during an outage is held for several minutes, and can still be
-/// waiting well after Redis is back.
-///
-/// Live updates only: everything else uses [`create_pool`], which is patient.
-pub async fn create_publisher(redis_url: &str) -> crate::Result<RedisPool> {
-    let client = redis::Client::open(redis_url)
-        .map_err(|e| crate::Error::Internal(format!("invalid redis URL: {e}")))?;
-    let config = ConnectionManagerConfig::new()
-        .set_number_of_retries(0)
-        .set_connection_timeout(LIVE_CONNECT_TIMEOUT);
-
-    ConnectionManager::new_with_config(client, config)
-        .await
-        .map_err(|e| crate::Error::Internal(format!("redis connection failed: {e}")))
 }
 
 /// Run a PING command — useful for health endpoints.
@@ -69,11 +62,10 @@ mod tests {
 
     /// How long the test waits for Redis before declaring it unreachable.
     ///
-    /// `create_pool` builds a [`ConnectionManager`], which retries with
-    /// exponential backoff internally and takes roughly eight minutes to give
-    /// up.  That behaviour is correct for production callers — a server should
-    /// ride out a Redis restart — so `create_pool` is left alone and the bound
-    /// is applied here, at the call site that wants to fail fast.
+    /// `create_pool` first waits for Redis with exponential backoff and takes
+    /// roughly eight minutes to give up.  That behaviour is correct for
+    /// production callers — a server should wait for its Redis to come up — so
+    /// the bound is applied here, at the call site that wants to fail fast.
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
     /// Opens a connection manager against a live Redis and PINGs it.
