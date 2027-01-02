@@ -105,6 +105,7 @@ pub fn Layout() -> impl IntoView {
     #[cfg(target_arch = "wasm32")]
     {
         use crate::cache::broadcast_queue::BroadcastQueue;
+        use crate::cache::tab_leader::SyncBroadcastMessage;
         use crate::cache::delete_route::DeleteRoute;
         use crate::cache::hydration_gate::HydrationGate;
         use crate::cache::idb_writer::IdbWriter;
@@ -241,7 +242,17 @@ pub fn Layout() -> impl IntoView {
                             hydration_gate.clone(),
                             queue.clone(),
                         ));
-                        channel.set_on_message(move |message| queue.deliver(message));
+                        let relayed_to = ws_client.clone();
+                        channel.set_on_message(move |message| {
+                            if matches!(
+                                message,
+                                SyncBroadcastMessage::Action(_)
+                                    | SyncBroadcastMessage::Complete { .. }
+                            ) {
+                                relayed_to.note_sync_data();
+                            }
+                            queue.deliver(message)
+                        });
                         // Until this tab wins the lock it owns no cache writer,
                         // so its own deletes go to the tab that does.
                         sync_store.set_delete_route(DeleteRoute::delegated(channel.clone()));
