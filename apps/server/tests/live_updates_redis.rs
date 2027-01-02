@@ -16,21 +16,25 @@
 //! ```
 
 pub mod common;
+mod redis_proxy;
 mod redis_support;
 
 use std::collections::HashSet;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
+use redis_proxy::proxy;
 use redis_support::{docker, eventually, redis_url, start_redis};
 use trakkt_auth::jwt::TokenKind;
 use trakkt_auth::sync_log_service::{self, SyncAudience};
 use trakkt_auth::websocket::WebSocketManager;
+use trakkt_core::test_helpers::channel::recv_soon;
 use trakkt_core::test_helpers::{seed_user, seed_workspace};
 use trakkt_server::state::AppState;
 use trakkt_types::sync::{SyncActionType, SyncResponse};
@@ -64,9 +68,9 @@ struct Server {
     address: std::net::SocketAddr,
 }
 
-/// A server whose listeners subscribe at `subscribe_url`. It publishes to the
-/// Redis at `TEST_REDIS_URL`.
-async fn server_subscribing_at(subscribe_url: String) -> Server {
+/// A server that publishes at `publish_url` and whose listeners subscribe at
+/// `subscribe_url`.
+async fn server_at(publish_url: String, subscribe_url: String) -> Server {
     let mut state = common::test_state().await;
     seed_user(&state.db, USER, "live@example.test")
         .await
@@ -74,7 +78,7 @@ async fn server_subscribing_at(subscribe_url: String) -> Server {
     seed_workspace(&state.db, WORKSPACE, USER)
         .await
         .expect("seed a workspace");
-    let pool = trakkt_core::redis::create_pool(&redis_url())
+    let pool = trakkt_core::redis::create_pool(&publish_url)
         .await
         .expect("connect to Redis");
     state.ws_manager = WebSocketManager::new(Some((pool, subscribe_url)), state.db.clone());
@@ -93,7 +97,7 @@ async fn server_subscribing_at(subscribe_url: String) -> Server {
 }
 
 async fn server() -> Server {
-    server_subscribing_at(redis_url()).await
+    server_at(redis_url(), redis_url()).await
 }
 
 /// Record a change and send it live, as a mutation does after committing.
@@ -342,7 +346,7 @@ async fn the_first_publish_after_a_restart_is_not_lost() {
 
     let listener = server().await;
     let mut conn = listener.state.ws_manager.connect(USER).expect("connect");
-    conn.rx.recv().await.expect("heartbeat");
+    recv_soon(&mut conn.rx, "the connect heartbeat").await;
     eventually("the listener", async || listeners().await == 1).await;
 
     publisher
@@ -350,15 +354,11 @@ async fn the_first_publish_after_a_restart_is_not_lost() {
         .ws_manager
         .send_to_user_raw(USER, "first")
         .await;
-    let got = tokio::time::timeout(Duration::from_secs(5), conn.rx.recv()).await;
-    assert_eq!(got.ok().flatten().as_deref(), Some("first"));
+    assert_eq!(recv_soon(&mut conn.rx, "the first publish").await, "first");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "stops and starts the Redis at TEST_REDIS_URL"]
-async fn a_change_is_served_promptly_while_redis_is_down() {
-    start_redis().await;
-    let server = server().await;
+/// Give the workspace four members besides the test user.
+async fn enrol_more_members(server: &Server) {
     for member in ["usr_second", "usr_third", "usr_fourth", "usr_fifth"] {
         seed_user(&server.state.db, member, &format!("{member}@example.test"))
             .await
@@ -371,6 +371,43 @@ async fn a_change_is_served_promptly_while_redis_is_down() {
         )
         .expect("enrol a member");
     }
+}
+
+/// With Redis not answering at all, a change must cost one wait, not one for
+/// each member.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts the Redis container behind TEST_REDIS_URL"]
+async fn a_redis_that_stops_answering_costs_a_change_one_wait_however_many_members() {
+    start_redis().await;
+    let network = proxy(true).await;
+    let server = server_at(network.url.clone(), redis_url()).await;
+    enrol_more_members(&server).await;
+    let tab = Tab::ready(&server).await;
+    change(&server, "open").await;
+    tab.sees("open").await;
+
+    network.answering.send(false).expect("proxy is running");
+    // The first waits on the open connection, the second on a new one.
+    for id in ["silent", "still-silent"] {
+        let started = Instant::now();
+        change(&server, id).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{id} took {:?}",
+            started.elapsed()
+        );
+    }
+    network.answering.send(true).expect("proxy is running");
+    change(&server, "answering").await;
+    tab.sees("answering").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "stops and starts the Redis at TEST_REDIS_URL"]
+async fn a_change_is_served_promptly_while_redis_is_down() {
+    start_redis().await;
+    let server = server().await;
+    enrol_more_members(&server).await;
     let tab = Tab::ready(&server).await;
 
     docker("stop");
@@ -392,36 +429,12 @@ async fn a_change_is_served_promptly_while_redis_is_down() {
     tab.sees("back").await;
 }
 
-/// A stand-in for the network in front of Redis: while `answering` is false it
-/// accepts connections and never says anything.
-async fn silent_until(answering: tokio::sync::watch::Receiver<bool>) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let address = listener.local_addr().expect("address");
-    let upstream = redis_url().trim_start_matches("redis://").to_string();
-    tokio::spawn(async move {
-        // Held so that silent connections stay open.
-        let mut silent = Vec::new();
-        while let Ok((mut inbound, _)) = listener.accept().await {
-            if !*answering.borrow() {
-                silent.push(inbound);
-                continue;
-            }
-            let upstream = upstream.clone();
-            tokio::spawn(async move {
-                let mut outbound = TcpStream::connect(&upstream).await.expect("reach Redis");
-                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
-            });
-        }
-    });
-    format!("redis://{address}")
-}
-
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs Redis at TEST_REDIS_URL"]
+#[ignore = "starts the Redis container behind TEST_REDIS_URL"]
 async fn a_redis_that_never_answers_does_not_hold_up_sync() {
     start_redis().await;
-    let (answer, answering) = tokio::sync::watch::channel(false);
-    let server = server_subscribing_at(silent_until(answering).await).await;
+    let network = proxy(false).await;
+    let server = server_at(redis_url(), network.url.clone()).await;
     change(&server, "before-opening").await;
 
     let opened = Instant::now();
@@ -435,7 +448,8 @@ async fn a_redis_that_never_answers_does_not_hold_up_sync() {
     // Published while no listener is subscribed.
     change(&server, "unheard").await;
 
-    answer.send(true).expect("proxy is running");
+    assert!(network.accepted.load(Ordering::SeqCst) > 0, "nothing went through the proxy");
+    network.answering.send(true).expect("proxy is running");
     tab.sees("unheard").await;
     change(&server, "after").await;
     tab.sees("after").await;

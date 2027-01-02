@@ -2,8 +2,8 @@
 
 //! Redis-backed KVStore implementation.
 //!
-//! Wraps `redis::aio::ConnectionManager` (aliased as [`crate::RedisPool`])
-//! which automatically reconnects on failures and is cheaply cloneable.
+//! Runs over [`crate::RedisPool`], which connects when a command needs it and
+//! is cheaply cloneable.
 
 use redis::AsyncCommands;
 

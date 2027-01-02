@@ -186,7 +186,7 @@ struct Inner {
     subscribers: DashMap<String, Subscriber>,
     /// `Some` = multi-replica mode (Redis pub/sub enabled).
     /// `None` = single-instance mode (direct local delivery, no pub/sub).
-    /// Tuple is (ConnectionManager for PUBLISH, redis_url for subscriber connections).
+    /// Tuple is (shared connection for PUBLISH, redis_url for subscriber connections).
     redis: Option<(RedisPool, String)>,
     /// Database pool (for broadcast_to_workspace — queries workspace_users).
     db: DbPool,
@@ -324,29 +324,34 @@ impl WebSocketManager {
 
     // ── Delivery (private) ────────────────────────────────────────────────
 
-    /// Route a pre-serialized JSON message to a user.
+    /// Route a pre-serialized JSON message to users.
     ///
     /// The caller doesn't know or care whether delivery uses Redis pub/sub
     /// (multi-pod) or direct local dispatch (single-instance). This is the
     /// single decision point for that routing.
-    async fn deliver(&self, user_id: &str, json: &str) {
+    async fn deliver(&self, user_ids: &[&str], json: &str) {
         if let Some((redis, _)) = &self.inner.redis {
-            let channel = format!("{REDIS_CHANNEL_PREFIX}{user_id}");
-            let mut conn = redis.clone();
-            let mut publish = redis::cmd("PUBLISH");
-            publish.arg(&channel).arg(json);
-            // `ConnectionManager` learns that its connection died from a command
-            // failing on it, and reconnects then. So the first PUBLISH after a
-            // Redis restart always fails; the second uses the new connection.
-            // If the first did arrive, the client applies the change twice,
-            // which is harmless: sync actions are upserts and deletes.
-            if publish.query_async::<i64>(&mut conn).await.is_err()
-                && let Err(e) = publish.query_async::<i64>(&mut conn).await
+            // One request for all of them: a request waits on this, and with
+            // Redis unreachable it must not wait once per recipient.
+            // If a repeat delivers a message twice, the client applies the
+            // change twice, which is harmless: sync actions are upserts and
+            // deletes.
+            let mut publish = redis::pipe();
+            for user_id in user_ids {
+                publish
+                    .cmd("PUBLISH")
+                    .arg(format!("{REDIS_CHANNEL_PREFIX}{user_id}"))
+                    .arg(json);
+            }
+            if !user_ids.is_empty()
+                && let Err(e) = redis.query_repeatable(&publish).await
             {
-                tracing::error!("Redis PUBLISH to {channel} failed: {e}");
+                tracing::error!("Redis PUBLISH to {} users failed: {e}", user_ids.len());
             }
         } else {
-            self.deliver_to_local_user(user_id, json);
+            for user_id in user_ids {
+                self.deliver_to_local_user(user_id, json);
+            }
         }
     }
 
@@ -361,12 +366,12 @@ impl WebSocketManager {
                 return;
             }
         };
-        self.deliver(user_id, &json).await;
+        self.deliver(&[user_id], &json).await;
     }
 
     /// Send a pre-serialized JSON string to a user.
     pub async fn send_to_user_raw(&self, user_id: &str, json: &str) {
-        self.deliver(user_id, json).await;
+        self.deliver(&[user_id], json).await;
     }
 
     /// Broadcast a message to all members of a workspace.
@@ -400,12 +405,12 @@ impl WebSocketManager {
             }
         };
 
-        for (member_user_id,) in members {
-            if exclude_user_id == Some(member_user_id.as_str()) {
-                continue;
-            }
-            self.deliver(&member_user_id, &json).await;
-        }
+        let recipients: Vec<&str> = members
+            .iter()
+            .map(|(member,)| member.as_str())
+            .filter(|member| exclude_user_id != Some(*member))
+            .collect();
+        self.deliver(&recipients, &json).await;
     }
 
     /// Broadcast a pre-serialized JSON string to all members of a workspace.
@@ -471,9 +476,8 @@ impl WebSocketManager {
                 }
             };
 
-        for (user_id,) in recipients {
-            self.deliver(&user_id, json).await;
-        }
+        let recipients: Vec<&str> = recipients.iter().map(|(user,)| user.as_str()).collect();
+        self.deliver(&recipients, json).await;
     }
 
     /// Get the count of local connections across all users on this pod.
@@ -488,7 +492,7 @@ impl WebSocketManager {
     /// Start a Redis subscriber for a user. Runs in a background tokio task
     /// until [`Self::disconnect`] cancels it.
     ///
-    /// IMPORTANT: `ConnectionManager` (RedisPool) does NOT support SUBSCRIBE.
+    /// IMPORTANT: the shared connection (`RedisPool`) does NOT support SUBSCRIBE.
     /// We must create a fresh `redis::Client` for the subscriber connection.
     fn start_redis_subscriber(&self, user_id: &str, redis_url: &str) -> Subscriber {
         let user_id = user_id.to_string();
@@ -552,6 +556,11 @@ impl WebSocketManager {
     /// that were published while nobody was listening.
     fn close_connections(&self, user_id: &str) {
         if let Some(mut conns) = self.inner.connections.get_mut(user_id) {
+            tracing::info!(
+                user_id,
+                connections = conns.len(),
+                "Closing WebSocket connections so that they catch up on missed changes"
+            );
             for conn in conns.drain() {
                 // `notify_one` leaves a permit behind; see `deliver_to_local_user`.
                 conn.kill.notify_one();

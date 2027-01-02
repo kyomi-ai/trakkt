@@ -1,49 +1,192 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Redis connection manager via the `redis` crate.
+//! The connection every Redis command goes over.
 
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use redis::aio::{ConnectionManager, ConnectionManagerConfig};
+use futures_util::FutureExt;
+use futures_util::future::{BoxFuture, Shared};
+use redis::aio::{ConnectionLike, ConnectionManager, MultiplexedConnection};
+use redis::{Cmd, ErrorKind, Pipeline, RedisError, RedisFuture, RedisResult, Value};
+use tokio::time::Instant;
 
-/// Type alias for the Redis connection manager.
+/// Longest one Redis command may take, connecting included.
 ///
-/// `ConnectionManager` reconnects by itself: a command that finds the
-/// connection gone fails and starts one new attempt. It is cheaply cloneable
-/// (internally Arc'd).
-pub type RedisPool = ConnectionManager;
-
-/// Longest one attempt to connect to Redis may take.
-///
-/// A server that accepts the connection and never answers would otherwise hold
-/// the attempt, and the request waiting on it, open for good.
+/// Commands are issued while a request is being served. Without a limit, a
+/// connection that no longer answers would hold the request open for good.
 pub const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Create a Redis connection manager from the given URL.
+/// A connection being opened, or the open one. Everyone who needs it while it
+/// is being opened waits on the same attempt.
+type Connection = Shared<BoxFuture<'static, Result<MultiplexedConnection, Arc<RedisError>>>>;
+
+/// The shared Redis connection. Cheap to clone; clones share it.
+///
+/// It connects when a command needs it, and drops the connection when anything
+/// fails, so that the next command connects afresh. Nothing reconnects in the
+/// background, and no command is repeated unless the caller asks for that with
+/// [`RedisPool::query_repeatable`].
+///
+/// This is used instead of the crate's `ConnectionManager`, which keeps a failed
+/// reconnect, and never tries again, unless it failed on the network: one
+/// rejected password left every later command failing.
+///
+/// A command whose caller gives up cannot shift replies onto later commands:
+/// `MultiplexedConnection` pairs each reply with its command and discards the
+/// ones nobody is waiting for.
+#[derive(Clone)]
+pub struct RedisPool {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    client: redis::Client,
+    connection: Mutex<Option<Connection>>,
+}
+
+impl RedisPool {
+    fn new(client: redis::Client) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                client,
+                connection: Mutex::new(None),
+            }),
+        }
+    }
+
+    /// Run a pipeline that is safe to run twice, such as one that only
+    /// publishes.
+    ///
+    /// A connection that was already open may turn out to be dead only when it
+    /// is used, as after a Redis restart, so the pipeline is then run once more
+    /// on a new one. A connection that could not be opened is not tried again.
+    /// Both runs share one [`ATTEMPT_TIMEOUT`].
+    pub async fn query_repeatable(&self, pipeline: &Pipeline) -> RedisResult<()> {
+        let deadline = Instant::now() + ATTEMPT_TIMEOUT;
+        let was_open = self
+            .slot()
+            .as_ref()
+            .is_some_and(|connection| matches!(connection.peek(), Some(Ok(_))));
+        let run = async || {
+            self.run(deadline, async |mut connection| {
+                let replies = connection
+                    .req_packed_commands(pipeline, 0, pipeline.len())
+                    .await?;
+                for reply in replies {
+                    reply.extract_error()?;
+                }
+                Ok(())
+            })
+            .await
+        };
+        let first = run().await;
+        if first.is_err() && was_open && Instant::now() < deadline {
+            run().await
+        } else {
+            first
+        }
+    }
+
+    /// Run `command` on the connection, opening it if need be, and drop the
+    /// connection if anything fails before `deadline`.
+    async fn run<T>(
+        &self,
+        deadline: Instant,
+        command: impl AsyncFnOnce(MultiplexedConnection) -> RedisResult<T>,
+    ) -> RedisResult<T> {
+        let connection = self.connection();
+        let reply = tokio::time::timeout_at(deadline, async {
+            let open = connection.clone().await.map_err(|e| {
+                RedisError::from((e.kind(), "cannot connect to Redis", e.to_string()))
+            })?;
+            command(open).await
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(RedisError::from((ErrorKind::IoError, "Redis did not answer in time")))
+        });
+
+        if reply.is_err() {
+            let mut slot = self.slot();
+            // Another command may have replaced it already.
+            if slot.as_ref().is_some_and(|current| current.ptr_eq(&connection)) {
+                *slot = None;
+            }
+        }
+        reply
+    }
+
+    fn connection(&self) -> Connection {
+        self.slot()
+            .get_or_insert_with(|| {
+                let client = self.inner.client.clone();
+                async move {
+                    client
+                        .get_multiplexed_async_connection()
+                        .await
+                        .map_err(Arc::new)
+                }
+                .boxed()
+                .shared()
+            })
+            .clone()
+    }
+
+    /// The lock is never held across an await, and nothing under it can panic.
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<Connection>> {
+        self.inner
+            .connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl ConnectionLike for RedisPool {
+    fn req_packed_command<'a>(&'a mut self, cmd: &'a Cmd) -> RedisFuture<'a, Value> {
+        self.run(Instant::now() + ATTEMPT_TIMEOUT, async move |mut connection| {
+            connection.req_packed_command(cmd).await?.extract_error()
+        })
+        .boxed()
+    }
+
+    fn req_packed_commands<'a>(
+        &'a mut self,
+        cmd: &'a Pipeline,
+        offset: usize,
+        count: usize,
+    ) -> RedisFuture<'a, Vec<Value>> {
+        self.run(Instant::now() + ATTEMPT_TIMEOUT, async move |mut connection| {
+            connection
+                .req_packed_commands(cmd, offset, count)
+                .await?
+                .into_iter()
+                .map(Value::extract_error)
+                .collect()
+        })
+        .boxed()
+    }
+
+    fn get_db(&self) -> i64 {
+        self.inner.client.get_connection_info().redis.db
+    }
+}
+
+/// Create the shared connection for the given URL.
 ///
 /// Waits for Redis first, with the crate's own schedule of retries, and fails if
-/// it never answers. The manager returned makes one attempt per reconnect, so
-/// its commands fail at once while Redis is away. Commands are issued while a
-/// request is being served, and with the crate's default of six retries, waiting
-/// up to a minute between them, one issued during an outage is held for several
-/// minutes, and can still be waiting well after Redis is back.
+/// it never answers.
 pub async fn create_pool(redis_url: &str) -> crate::Result<RedisPool> {
     let client = redis::Client::open(redis_url)
         .map_err(|e| crate::Error::Internal(format!("invalid redis URL: {e}")))?;
-    let failed = |e| crate::Error::Internal(format!("redis connection failed: {e}"));
 
     // The patient wait, on a connection that is then dropped.
-    ConnectionManager::new(client.clone()).await.map_err(failed)?;
-
-    let config = ConnectionManagerConfig::new()
-        .set_number_of_retries(0)
-        .set_connection_timeout(ATTEMPT_TIMEOUT);
-    let manager = ConnectionManager::new_with_config(client, config)
+    ConnectionManager::new(client.clone())
         .await
-        .map_err(failed)?;
+        .map_err(|e| crate::Error::Internal(format!("redis connection failed: {e}")))?;
 
-    tracing::info!("Redis connection manager ready");
-    Ok(manager)
+    tracing::info!("Redis connection ready");
+    Ok(RedisPool::new(client))
 }
 
 /// Run a PING command — useful for health endpoints.

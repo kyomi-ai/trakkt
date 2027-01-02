@@ -207,7 +207,8 @@ async fn handle_authenticated_ws(
     });
 
     // Wait for either side to finish, or for the manager to kill this
-    // connection because it stopped draining its outbound buffer.
+    // connection: because it stopped draining its outbound buffer, or because
+    // changes may have been missed while Redis was away.
     // Select on `&mut` so both handles survive the select: a dropped
     // `JoinHandle` detaches its task instead of stopping it, which would leave
     // the socket open after the loser is discarded.

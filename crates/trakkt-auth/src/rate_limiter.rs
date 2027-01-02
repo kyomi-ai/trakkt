@@ -2,8 +2,8 @@
 
 //! KV-backed fixed-window rate limiter.
 //!
-//! Replaces the previous Lua token bucket (Redis-only) with INCR + EXPIRE,
-//! which works with both Redis and InMemoryKVStore.
+//! Replaces the previous Lua token bucket (Redis-only) with a counter that
+//! expires, which works with both Redis and InMemoryKVStore.
 
 /// Sentinel value returned in `remaining` for endpoints that are not rate-limited.
 const UNLIMITED_REMAINING: u32 = u32::MAX;

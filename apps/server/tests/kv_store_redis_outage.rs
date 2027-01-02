@@ -98,7 +98,7 @@ async fn sign_in_is_refused_promptly_while_redis_is_down_and_works_afterwards() 
 }
 
 #[tokio::test]
-#[ignore = "needs Redis at TEST_REDIS_URL"]
+#[ignore = "starts the Redis container behind TEST_REDIS_URL"]
 async fn a_counter_on_redis_expires_a_window_after_its_first_increment() {
     start_redis().await;
     let kv = kv_at(&redis_url()).await;
@@ -113,7 +113,7 @@ async fn a_counter_on_redis_expires_a_window_after_its_first_increment() {
 
 /// A counter without an expiry would keep its address locked out for good.
 #[tokio::test]
-#[ignore = "needs Redis at TEST_REDIS_URL"]
+#[ignore = "starts the Redis container behind TEST_REDIS_URL"]
 async fn a_sign_in_counter_never_exists_without_its_expiry() {
     start_redis().await;
     let url = redis_url();
