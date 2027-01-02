@@ -109,6 +109,7 @@ async fn handle_authenticated_ws(
         tx: conn_tx,
         kill,
         catching_up,
+        first_subscribe,
     } = match state.ws_manager.connect(&user_id) {
         Ok(handle) => handle,
         Err(_) => {
@@ -174,6 +175,9 @@ async fn handle_authenticated_ws(
     // why closing this socket takes the explicit `kill` signal plus the aborts
     // below — neither `disconnect()` nor a dropped sender can end it.
     let mut recv_task = tokio::spawn(async move {
+        // A sync request answered before the Redis listener is up could miss a
+        // change made in between.
+        first_subscribe.finished().await;
         while let Some(Ok(msg)) = ws_receiver.next().await {
             match msg {
                 ws::Message::Text(text) => {
@@ -220,11 +224,8 @@ async fn handle_authenticated_ws(
             }
         }
         _ = kill.notified() => {
-            tracing::warn!(
-                user_id = %user_id,
-                connection_id,
-                "WebSocket terminated by manager: client was not draining its sync stream"
-            );
+            // The manager logs why.
+            tracing::debug!(user_id = %user_id, connection_id, "WebSocket closed by manager");
         }
     }
 

@@ -86,7 +86,18 @@ async fn serve() {
     };
 
     // WebSocket manager
-    let ws_redis = redis.as_ref().map(|pool| (pool.clone(), redis_url.clone().expect("redis pool implies url")));
+    // Publishing live updates has a connection of its own, which does not hold a
+    // request while Redis is away. The pool above has already waited for Redis.
+    let ws_redis = match redis_url {
+        Some(url) => match trakkt_core::redis::create_publisher(&url).await {
+            Ok(publisher) => Some((publisher, url)),
+            Err(e) => {
+                tracing::error!(error = %e, "Failed to connect to Redis");
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
     let ws_manager = trakkt_auth::websocket::WebSocketManager::new(ws_redis, db.clone());
 
     // Connect manager (terminal session relay)

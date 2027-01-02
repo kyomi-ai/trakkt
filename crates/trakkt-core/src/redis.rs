@@ -2,7 +2,9 @@
 
 //! Redis connection manager via the `redis` crate.
 
-use redis::aio::ConnectionManager;
+use std::time::Duration;
+
+use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 
 /// Type alias for the Redis connection manager.
 ///
@@ -23,6 +25,34 @@ pub async fn create_pool(redis_url: &str) -> crate::Result<RedisPool> {
     Ok(manager)
 }
 
+/// Longest one attempt to connect to Redis for live updates may take, both to
+/// publish and to subscribe.
+///
+/// A server that accepts the connection and never answers would otherwise hold
+/// the attempt open for good.
+pub const LIVE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Create the connection manager that publishes live updates.
+///
+/// Publishing happens while a request is being served, so this manager makes one
+/// attempt per reconnect and fails its commands at once while Redis is away. With
+/// the crate's default of six retries, waiting up to a minute between them, a
+/// command issued during an outage is held for several minutes, and can still be
+/// waiting well after Redis is back.
+///
+/// Live updates only: everything else uses [`create_pool`], which is patient.
+pub async fn create_publisher(redis_url: &str) -> crate::Result<RedisPool> {
+    let client = redis::Client::open(redis_url)
+        .map_err(|e| crate::Error::Internal(format!("invalid redis URL: {e}")))?;
+    let config = ConnectionManagerConfig::new()
+        .set_number_of_retries(0)
+        .set_connection_timeout(LIVE_CONNECT_TIMEOUT);
+
+    ConnectionManager::new_with_config(client, config)
+        .await
+        .map_err(|e| crate::Error::Internal(format!("redis connection failed: {e}")))
+}
+
 /// Run a PING command — useful for health endpoints.
 pub async fn ping(conn: &mut RedisPool) -> crate::Result<()> {
     redis::cmd("PING")
@@ -36,7 +66,6 @@ pub async fn ping(conn: &mut RedisPool) -> crate::Result<()> {
 mod tests {
     use super::*;
     use crate::config::Config;
-    use std::time::Duration;
 
     /// How long the test waits for Redis before declaring it unreachable.
     ///
