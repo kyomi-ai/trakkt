@@ -32,6 +32,7 @@ spec:
         app: trakkt
     spec:
       serviceAccountName: default
+      automountServiceAccountToken: false
       containers:
         - name: trakkt
           image: trakkt:latest  # Replace with your registry, e.g. ghcr.io/your-org/trakkt:latest
@@ -281,6 +282,8 @@ spec:
             capabilities:
               drop:
                 - ALL
+            seccompProfile:
+              type: RuntimeDefault
 
       volumes:
         - name: tmp
