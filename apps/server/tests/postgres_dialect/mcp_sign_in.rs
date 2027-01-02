@@ -20,13 +20,13 @@ use trakkt_core::{
     sql_compat,
     test_helpers::{seed_user, seed_workspace},
 };
-use trakkt_server::state::AppState;
 use url::{Url, form_urlencoded};
 
 use super::{
     TEAM, USER, WORKSPACE, common, seed_tenancy, server_pages::WithFrontend,
     sign_in_support as browser,
 };
+use super::tokens::{token, token_with_claims};
 use browser::{
     APPROVE, CALLBACK, CLIENT_STATE, ORIGIN, Reply, answer, authorize_path, decide, form, post,
     read_page, register, send, shown, sign_in, visit,
@@ -66,17 +66,6 @@ fn assert_refused(reply: &Reply, case: &str) {
     assert!(reply.header(header::LOCATION).is_empty(), "{case}");
     assert!(reply.header(header::REFRESH).is_empty(), "{case}");
     assert_no_code(reply, case);
-}
-
-async fn token(state: &AppState, form: String) -> Reply {
-    send(
-        state,
-        Request::post("/api/v1/oauth/token")
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(Body::from(form))
-            .expect("build the token request"),
-    )
-    .await
 }
 
 dual_backend_test! {
@@ -299,14 +288,17 @@ dual_backend_test! {
     async fn mcp_sign_in_approval_needs_a_browser_session(db) {
         let state = state_on(db).await;
         let client = register(&state, "Editor").await;
-        let app = std::collections::HashMap::from([
-            ("email".to_owned(), serde_json::json!("dialect@example.test")),
-            ("workspace_id".to_owned(), serde_json::json!(WORKSPACE)),
-            ("client_name".to_owned(), serde_json::json!("Editor")),
-        ]);
-        for (case, claims) in [("an app's token", app), ("a bare token", Default::default())] {
-            let token = trakkt_auth::jwt::create_access_token_str(USER, &state.config.jwt_secret, 5, claims)
-                .expect("mint a token");
+        let app = serde_json::json!({
+            "email": "dialect@example.test",
+            "workspace_id": WORKSPACE,
+            "client_name": "Editor",
+        });
+        for (case, claims) in [
+            ("an app's token", app),
+            ("a live connection token", serde_json::json!({"token_use": "live"})),
+            ("a token that names no use", serde_json::json!({"email": "dialect@example.test"})),
+        ] {
+            let token = token_with_claims(&state, USER, claims);
             let cookie = format!("{}={token}", common::access_token_cookie_name());
 
             let reply = visit(&state, &authorize_path(&client), Some(&cookie)).await;

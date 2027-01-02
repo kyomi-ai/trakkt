@@ -53,6 +53,28 @@ const BASE_RECONNECT_DELAY_MS: u32 = 1000;
 
 /// Maximum reconnect delay in milliseconds (30 seconds).
 const MAX_RECONNECT_DELAY_MS: u32 = 30_000;
+/// Close code for a user who may not have this workspace's data
+/// (`apps/server/src/routes/websocket.rs`).
+const CLOSE_FORBIDDEN: u16 = 4003;
+
+/// What follows a close this tab did not ask for.
+#[derive(Debug, PartialEq, Eq)]
+enum AfterClose {
+    Reconnect,
+    ReloadPage,
+    Stop,
+}
+
+/// A refusal is final: a fresh token would be refused the same way. Only a page
+/// that was being sent data reloads, so a page load that is refused outright
+/// cannot reload in a loop.
+fn after_close(code: u16, received_sync: bool) -> AfterClose {
+    match (code, received_sync) {
+        (CLOSE_FORBIDDEN, true) => AfterClose::ReloadPage,
+        (CLOSE_FORBIDDEN, false) => AfterClose::Stop,
+        _ => AfterClose::Reconnect,
+    }
+}
 
 /// Shared mutable state for the WebSocket connection.
 ///
@@ -71,6 +93,9 @@ struct WsState {
     intentional_close: bool,
     /// Current reconnect attempt count.
     reconnect_attempts: u32,
+    /// Whether this page has been sent any of the workspace's data, over this
+    /// socket or relayed by the tab that holds it.
+    received_sync: bool,
     /// Handle to the pending reconnect timeout (if any).
     reconnect_timeout: Option<SendWrapper<gloo_timers::callback::Timeout>>,
 }
@@ -84,6 +109,7 @@ impl WsState {
             connecting: false,
             intentional_close: false,
             reconnect_attempts: 0,
+            received_sync: false,
             reconnect_timeout: None,
         }
     }
@@ -131,6 +157,11 @@ impl WebSocketClient {
         self.inner.with_value(|handle| {
             handle.state.borrow_mut().on_message = Some(Box::new(callback));
         });
+    }
+
+    /// Record that the tab holding the socket relayed workspace data to this one.
+    pub fn note_sync_data(&self) {
+        self.inner.with_value(|handle| handle.state.borrow_mut().received_sync = true);
     }
 
     /// Open the socket on a handle built by [`disconnected`].
@@ -366,6 +397,7 @@ fn do_connect(
             }
         };
 
+        onmsg_state.borrow_mut().received_sync = true;
         let s = onmsg_state.borrow();
         if let Some(ref cb) = s.on_message {
             cb(msg);
@@ -396,15 +428,30 @@ fn do_connect(
         onclose_conn.set(ConnectionState::Disconnected);
         onclose_state.borrow_mut().ws = None;
 
-        // Only attempt reconnection if not intentionally closed.
-        let intentional = onclose_state.borrow().intentional_close;
-        if !intentional {
-            schedule_reconnect(
+        let (intentional, received_sync) = {
+            let s = onclose_state.borrow();
+            (s.intentional_close, s.received_sync)
+        };
+        if intentional {
+            return;
+        }
+        match after_close(code, received_sync) {
+            AfterClose::Reconnect => schedule_reconnect(
                 onclose_state.clone(),
                 onclose_conn.clone(),
                 uid_close.clone(),
                 wid_close.clone(),
-            );
+            ),
+            // What is on screen is no longer the user's to see, or to keep
+            // current: load the page again.
+            AfterClose::ReloadPage => {
+                if let Some(window) = web_sys::window()
+                    && let Err(e) = window.location().reload()
+                {
+                    web_sys::console::error_1(&e);
+                }
+            }
+            AfterClose::Stop => {}
         }
     });
     ws.set_onclose(Some(on_close.as_ref().unchecked_ref()));
@@ -490,6 +537,16 @@ mod wasm_tests {
     use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
 
     wasm_bindgen_test_configure!(run_in_browser);
+
+    #[wasm_bindgen_test]
+    fn only_a_page_that_received_data_reloads_when_refused() {
+        assert_eq!(after_close(CLOSE_FORBIDDEN, true), AfterClose::ReloadPage);
+        assert_eq!(after_close(CLOSE_FORBIDDEN, false), AfterClose::Stop);
+        for code in [1000, 1001, 1006, 4001, 4029] {
+            assert_eq!(after_close(code, true), AfterClose::Reconnect);
+            assert_eq!(after_close(code, false), AfterClose::Reconnect);
+        }
+    }
 
     #[wasm_bindgen_test]
     async fn explicit_reconnect_cancels_the_pending_browser_timeout() {

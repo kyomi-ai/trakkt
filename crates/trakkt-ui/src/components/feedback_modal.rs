@@ -36,33 +36,7 @@ const TEXTAREA_CLASS: &str = "w-full min-h-[120px] resize-y bg-transparent borde
 /// screenshots, well within the 2MB server limit even on HiDPI displays),
 /// and stops all tracks immediately.
 #[cfg(target_arch = "wasm32")]
-#[wasm_bindgen::prelude::wasm_bindgen(inline_js = r#"
-export async function captureScreenshot() {
-    const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: { displaySurface: 'browser' },
-        preferCurrentTab: true,
-    });
-    const track = stream.getVideoTracks()[0];
-
-    // Create a video element to capture a frame
-    const video = document.createElement('video');
-    video.srcObject = stream;
-    video.autoplay = true;
-    await new Promise(resolve => { video.onloadeddata = resolve; });
-    // Small delay to ensure the frame is fully rendered
-    await new Promise(resolve => setTimeout(resolve, 100));
-
-    const canvas = document.createElement('canvas');
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    const ctx = canvas.getContext('2d');
-    ctx.drawImage(video, 0, 0);
-
-    stream.getTracks().forEach(t => t.stop());
-
-    return canvas.toDataURL('image/jpeg', 0.85);
-}
-"#)]
+#[wasm_bindgen::prelude::wasm_bindgen(module = "/js/screen_capture.js")]
 extern "C" {
     #[wasm_bindgen::prelude::wasm_bindgen(js_name = "captureScreenshot", catch)]
     async fn capture_screenshot_js() -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;

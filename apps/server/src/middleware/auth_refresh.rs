@@ -2,8 +2,8 @@
 
 //! Transparent access-token auto-refresh middleware.
 //!
-//! Sits in front of protected routes. If the `access_token` cookie is missing
-//! or expired but a valid `refresh_token` cookie is present, silently mints a
+//! Sits in front of protected routes. If the `access_token` cookie is missing,
+//! expired or not a web session but a valid `refresh_token` cookie is present, silently mints a
 //! new access token and rotates the refresh token so the downstream
 //! `AuthUser` extractor sees a fresh credential. The browser gets the new
 //! cookies via `Set-Cookie` on the response.
@@ -52,10 +52,10 @@ pub async fn auth_refresh_middleware(
         return next.run(req).await;
     }
 
-    // Fast path: if access_token is present AND valid, pass through with no
+    // Fast path: if access_token is a valid web session, pass through with no
     // work. This is the common case on every request and must stay cheap.
     let access_ok = extract_cookie(req.headers(), access_cookie_name)
-        .map(|tok| trakkt_auth::jwt::validate_token(&tok, &state.config.jwt_secret).is_ok())
+        .map(|tok| trakkt_auth::jwt::validate_web_session(&tok, &state.config.jwt_secret).is_ok())
         .unwrap_or(false);
 
     if access_ok {

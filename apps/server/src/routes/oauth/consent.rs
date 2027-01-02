@@ -8,7 +8,6 @@
 //! a CSRF value in the form. It is taken from the key-value store atomically,
 //! so it is answered at most once across every server instance.
 
-use std::collections::HashMap;
 
 use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
@@ -101,12 +100,6 @@ fn internal(error: trakkt_core::Error) -> OAuthError {
         .into()
 }
 
-/// Signing in, and refreshing a session, issue a token that names the person's
-/// email and no app.
-fn is_browser_session(claims: &HashMap<String, serde_json::Value>) -> bool {
-    claims.contains_key("email") && !claims.contains_key("client_name")
-}
-
 /// Who is at the browser.
 ///
 /// Anything but a browser session counts as signed out.
@@ -116,14 +109,11 @@ fn is_browser_session(claims: &HashMap<String, serde_json::Value>) -> bool {
 pub(super) async fn visitor(state: &AppState, headers: &HeaderMap) -> Result<Visitor, OAuthError> {
     let name = &trakkt_core::constants::get().cookies.access_token_name;
     let Some(claims) = trakkt_auth::cookies::get_cookie_value(headers, name)
-        .and_then(|token| jwt::validate_token(token, &state.config.jwt_secret).ok())
+        .and_then(|token| jwt::validate_web_session(token, &state.config.jwt_secret).ok())
         .map(|token| token.claims)
     else {
         return Ok(Visitor::SignedOut);
     };
-    if !is_browser_session(&claims.extra) {
-        return Ok(Visitor::SignedOut);
-    }
     let Some(user) = user_service::get_user_by_id(&state.db, &claims.sub)
         .await
         .map_err(internal)?
@@ -413,19 +403,6 @@ async fn page(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_a_token_naming_a_person_and_no_app_is_a_browser_session() {
-        let claims = |names: &[&str]| {
-            names
-                .iter()
-                .map(|name| ((*name).to_owned(), serde_json::json!("x")))
-                .collect::<HashMap<_, _>>()
-        };
-        assert!(is_browser_session(&claims(&["user_id", "email"])));
-        assert!(!is_browser_session(&claims(&["email", "client_name"])));
-        assert!(!is_browser_session(&claims(&[])));
-    }
 
     #[test]
     fn the_destination_picks_out_who_receives_the_answer() {

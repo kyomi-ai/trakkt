@@ -60,6 +60,9 @@ serde_json = { workspace = true }
 url = { workspace = true }
 sqlx = { workspace = true }
 uuid = { workspace = true }
+tokio-tungstenite = { version = "0.28", features = ["connect"] }
+jsonwebtoken = { workspace = true }
+chrono = { workspace = true }
 
 [lints]
 workspace = true

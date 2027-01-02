@@ -9,7 +9,7 @@
 //!   [`ServerMessage`] commands and send [`AgentMessage`] events.
 //!
 //! - `GET /ws/connect/terminal` — Browser terminal WebSocket (authenticated via
-//!   JWT query parameter). Browsers send [`ServerMessage`] commands (spawn,
+//!   a live connection token in a query parameter). Browsers send [`ServerMessage`] commands (spawn,
 //!   input, resize, kill) and receive relayed [`AgentMessage`] events.
 //!
 //! The server never executes commands — it is purely a relay. Session routing
@@ -26,6 +26,9 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use trakkt_connect_protocol::wire::{AgentMessage, ServerMessage};
+
+use trakkt_auth::jwt::TokenKind;
+use trakkt_types::enums::ActionSource;
 
 use super::auth_shared;
 use crate::state::AppState;
@@ -44,8 +47,8 @@ const CLOSE_AUTH_REQUIRED: u16 = 4001;
 
 /// Agent WebSocket upgrade handler.
 ///
-/// Authentication: Bearer token (`Authorization: Bearer trakkt-...` or JWT)
-/// from the HTTP headers during the WebSocket handshake.
+/// Authentication: a personal API key (`Authorization: Bearer trakkt-...`) or a
+/// web session, from the HTTP headers during the WebSocket handshake.
 pub async fn agent_ws_handler(
     ws: ws::WebSocketUpgrade,
     State(state): State<AppState>,
@@ -62,7 +65,7 @@ async fn handle_agent_ws(socket: ws::WebSocket, state: AppState, headers: Header
             workspace_id: "workspace-local".to_string(),
             user_id: "user-local".to_string(),
             scopes: vec![],
-            action_source: trakkt_types::enums::ActionSource::Api,
+            action_source: ActionSource::Api,
             action_source_label: Some("connect-agent".to_string()),
         }
     } else {
@@ -75,9 +78,10 @@ async fn handle_agent_ws(socket: ws::WebSocket, state: AppState, headers: Header
         }
     };
 
+    // `resolve_auth` has already checked membership.
     if !state.config.is_personal()
         && (!auth.has_scope("write")
-            || !active_membership(&state, &auth.workspace_id, &auth.user_id).await)
+            || !matches!(auth.action_source, ActionSource::User | ActionSource::Api))
     {
         close_with_code(socket, CLOSE_AUTH_REQUIRED, "Workspace access denied").await;
         return;
@@ -326,43 +330,22 @@ async fn authenticate_terminal_ws(
     let claims = trakkt_auth::jwt::validate_token(token, &state.config.jwt_secret)
         .ok()?
         .claims;
+    if claims.kind() != Some(TokenKind::LiveConnection) {
+        return None;
+    }
+    let user_id = claims.sub;
 
-    let user_id = claims
-        .extra
-        .get("user_id")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| claims.sub.clone());
+    // The token names no workspace: use the user's current one.
+    let workspace_id =
+        trakkt_auth::user_service::get_user_workspace_context(&state.db, &user_id)
+            .await
+            .ok()??
+            .0
+            .workspace_id;
 
-    // Verify user exists and is active.
-    let user = trakkt_auth::user_service::get_user_by_id(&state.db, &user_id)
+    trakkt_auth::user_service::get_active_member(&state.db, &workspace_id, &user_id)
         .await
         .ok()??;
-
-    if !user.active {
-        tracing::warn!(user_id = %user_id, "Terminal WS rejected: user disabled");
-        return None;
-    }
-
-    // Get workspace_id from JWT claims, fall back to user's workspace context.
-    let workspace_id = match claims
-        .extra
-        .get("workspace_id")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-    {
-        Some(ws_id) => ws_id,
-        None => {
-            let ctx = trakkt_auth::user_service::get_user_workspace_context(&state.db, &user_id)
-                .await
-                .ok()??;
-            ctx.0.workspace_id
-        }
-    };
-
-    if !active_membership(state, &workspace_id, &user_id).await {
-        return None;
-    }
     Some((user_id, workspace_id))
 }
 
@@ -412,12 +395,4 @@ async fn close_with_code(socket: ws::WebSocket, code: u16, reason: &str) {
     ) {
         tracing::debug!("Connect authentication close failed or timed out");
     }
-}
-
-async fn active_membership(state: &AppState, workspace: &str, user: &str) -> bool {
-    if !matches!(trakkt_auth::user_service::get_user_by_id(&state.db, user).await, Ok(Some(record)) if record.active)
-    {
-        return false;
-    }
-    matches!(trakkt_auth::user_service::get_workspace_user(&state.db, workspace, user).await, Ok(Some(member)) if member.active)
 }

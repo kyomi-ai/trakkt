@@ -198,3 +198,56 @@ async fn an_absent_index_html_reports_the_frontend_is_not_built() {
         "the body must say the frontend was never built rather than be empty; got {body:?}"
     );
 }
+
+/// Put a file into the stand-in dist directory.
+fn add_file(dist: &TempDistDir, relative: &str) {
+    let path = std::path::Path::new(dist.path()).join(relative);
+    std::fs::create_dir_all(path.parent().expect("the file has a parent"))
+        .expect("create the asset's directory");
+    std::fs::write(path, "asset").expect("write the asset");
+}
+
+/// A file whose name carries a hash of its content may be kept for a year: a
+/// new build gives new content a new address.
+#[tokio::test]
+async fn a_content_hashed_file_is_cached_immutably() {
+    let dist = TempDistDir::containing("hashed-assets", INDEX_HTML);
+    for file in [
+        "trakkt-ui-b7a31d54df605ec7.js",
+        "trakkt-ui-b7a31d54df605ec7_bg.wasm",
+        "output-55c22f8aed7a12d1.css",
+    ] {
+        add_file(&dist, file);
+        let (status, _, cache_control) =
+            get(app(dist.path()).await, &format!("/{file}")).await;
+
+        assert_eq!(status, StatusCode::OK, "{file}");
+        assert_eq!(
+            cache_control.as_deref(),
+            Some("public, max-age=31536000, immutable"),
+            "{file}"
+        );
+    }
+}
+
+/// A file that keeps its address from one build to the next is revalidated,
+/// so a browser or CDN cannot go on serving the previous build's copy.
+#[tokio::test]
+async fn a_file_without_a_content_hash_is_revalidated() {
+    let dist = TempDistDir::containing("unhashed-assets", INDEX_HTML);
+    for file in [
+        // The folder's hash names the crate, not the file's content.
+        "snippets/trakkt-ui-4587db5487a4a3c8/inline0.js",
+        "snippets/trakkt-ui-4587db5487a4a3c8/js/console_errors.js",
+        "public/manifest.json",
+        "public/trakkt_icon_192.png",
+        "index.html",
+    ] {
+        add_file(&dist, file);
+        let (status, _, cache_control) =
+            get(app(dist.path()).await, &format!("/{file}")).await;
+
+        assert_eq!(status, StatusCode::OK, "{file}");
+        assert_eq!(cache_control.as_deref(), Some("no-cache"), "{file}");
+    }
+}

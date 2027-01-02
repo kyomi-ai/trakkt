@@ -14,6 +14,7 @@
 
 use axum::http::HeaderMap;
 use sha2::{Digest, Sha256};
+use trakkt_auth::jwt::TokenKind;
 use trakkt_types::enums::ActionSource;
 
 use crate::state::AppState;
@@ -52,9 +53,12 @@ struct ApiTokenLookupRow {
 
 /// Try to authenticate via JWT (OAuth 2.0) or legacy API token.
 ///
-/// Returns `None` if neither method succeeds. Checks in order:
+/// Returns `None` if neither method succeeds, or if the user is not an active
+/// member of the workspace the credential is for. Checks in order:
 /// 1. `Authorization: Bearer <token>` header (JWT or API token)
 /// 2. `access_token` cookie (session JWT from browser)
+///
+/// The JWT has to be a web session or a connected app's.
 pub async fn resolve_auth(headers: &HeaderMap, state: &AppState) -> Option<ResolvedAuth> {
     let token = extract_token(headers)?;
 
@@ -68,14 +72,11 @@ pub async fn resolve_auth(headers: &HeaderMap, state: &AppState) -> Option<Resol
             .map(|s| s.to_string())
             .unwrap_or_else(|| decoded.claims.sub.clone());
 
-        // Verify user exists and is active.
-        let user = trakkt_auth::user_service::get_user_by_id(&state.db, &user_id)
-            .await
-            .ok()??;
-
-        if !user.active {
-            return None;
-        }
+        let (action_source, action_source_label) = match decoded.claims.kind()? {
+            TokenKind::WebSession => (ActionSource::User, None),
+            TokenKind::ConnectedApp { client_name } => (ActionSource::Agent, Some(client_name)),
+            TokenKind::LiveConnection => return None,
+        };
 
         // Get workspace_id from JWT claims, fall back to user's workspace context.
         let workspace_id = decoded
@@ -98,28 +99,34 @@ pub async fn resolve_auth(headers: &HeaderMap, state: &AppState) -> Option<Resol
             }
         };
 
-        // Check if this is an OAuth agent token (has client_name in extra claims).
-        let (action_source, action_source_label) = match decoded
-            .claims
-            .extra
-            .get("client_name")
-            .and_then(|v| v.as_str())
-        {
-            Some(name) => (ActionSource::Agent, Some(name.to_string())),
-            None => (ActionSource::User, None),
-        };
-
-        return Some(ResolvedAuth {
-            workspace_id,
-            user_id,
-            scopes: vec![], // JWT users have full access
-            action_source,
-            action_source_label,
-        });
+        return admit(
+            &state.db,
+            ResolvedAuth {
+                workspace_id,
+                user_id,
+                scopes: vec![], // JWT users have full access
+                action_source,
+                action_source_label,
+            },
+        )
+        .await;
     }
 
     // 2. Legacy API token path (SHA-256 hash lookup).
     authenticate_bearer_token(&token, &state.db).await
+}
+
+/// Pass `auth` on only while its user is an active member of its workspace,
+/// whatever the credential says. A database error refuses.
+async fn admit(db: &trakkt_core::DbPool, auth: ResolvedAuth) -> Option<ResolvedAuth> {
+    match trakkt_auth::user_service::get_active_member(db, &auth.workspace_id, &auth.user_id).await {
+        Ok(Some(_)) => Some(auth),
+        Ok(None) => None,
+        Err(e) => {
+            tracing::error!(error = %e, "could not check workspace membership");
+            None
+        }
+    }
 }
 
 /// Validate a raw Bearer token against the `api_tokens` table (legacy path).
@@ -192,24 +199,27 @@ async fn authenticate_bearer_token(
     let workspace_id = match row.workspace_id {
         Some(ws_id) => ws_id,
         None => {
-            let ws: Option<(String,)> = trakkt_core::db_fetch_optional!(
-                db,
-                (String,),
-                "SELECT workspace_id FROM workspace_users WHERE user_id = $1 LIMIT 1",
-                &row.user_id
-            )
-            .ok()?;
+            let sql = format!(
+                "SELECT workspace_id FROM workspace_users \
+                 WHERE user_id = $1 AND active = {bt} LIMIT 1"
+            );
+            let ws: Option<(String,)> =
+                trakkt_core::db_fetch_optional!(db, (String,), &sql, &row.user_id).ok()?;
             ws?.0
         }
     };
 
-    Some(ResolvedAuth {
-        workspace_id,
-        user_id: row.user_id,
-        scopes,
-        action_source: ActionSource::Api,
-        action_source_label: Some(row.name),
-    })
+    admit(
+        db,
+        ResolvedAuth {
+            workspace_id,
+            user_id: row.user_id,
+            scopes,
+            action_source: ActionSource::Api,
+            action_source_label: Some(row.name),
+        },
+    )
+    .await
 }
 
 /// Extract a bearer token from the Authorization header or `access_token` cookie.

@@ -17,41 +17,7 @@ use wasm_bindgen::prelude::*;
 /// - `getConsoleErrors()` — returns JSON string of captured errors
 /// - `clearContext()` — clears errors (preserves init)
 #[cfg(target_arch = "wasm32")]
-#[wasm_bindgen(inline_js = r#"
-const MAX_ERRORS = 10;
-let consoleErrors = [];
-let initialized = false;
-
-export function initInterceptor() {
-    if (initialized) return;
-    const orig = console.error;
-    console.error = function(...args) {
-        const message = args.map(a => {
-            if (a instanceof Error) return `${a.name}: ${a.message}`;
-            if (typeof a === 'object') {
-                try { return JSON.stringify(a); } catch { return String(a); }
-            }
-            return String(a);
-        }).join(' ');
-        consoleErrors.push({
-            level: 'error',
-            message,
-            timestamp: new Date().toISOString(),
-        });
-        if (consoleErrors.length > MAX_ERRORS) consoleErrors.shift();
-        orig.apply(console, args);
-    };
-    initialized = true;
-}
-
-export function getConsoleErrors() {
-    return JSON.stringify(consoleErrors);
-}
-
-export function clearContext() {
-    consoleErrors = [];
-}
-"#)]
+#[wasm_bindgen(module = "/js/console_errors.js")]
 extern "C" {
     #[wasm_bindgen(js_name = "initInterceptor")]
     fn init_interceptor();
