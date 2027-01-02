@@ -211,7 +211,7 @@ mod tests {
     /// the bound is applied here, at the call site that wants to fail fast.
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
-    /// Opens a connection manager against a live Redis and PINGs it.
+    /// Opens a pool against a live Redis and PINGs it.
     ///
     /// This test needs a real Redis listening on `REDIS_URL` (default
     /// `redis://localhost:6381`).  Run it explicitly:

@@ -86,14 +86,12 @@ async fn sign_in_is_refused_promptly_while_redis_is_down_and_works_afterwards() 
     assert!(sign_in(&state).await, "cannot sign in to begin with");
 
     docker("stop");
-    // The first finds the connection dead, the later ones a failed reconnect.
+    // The first finds the connection dead, the later ones cannot open another.
     for _ in 0..3 {
         assert!(!sign_in(&state).await, "signed in without the sign-in limit");
     }
 
     start_redis().await;
-    // The first command after a restart may still find the failed reconnect.
-    sign_in(&state).await;
     assert!(sign_in(&state).await, "sign-in did not come back");
 }
 

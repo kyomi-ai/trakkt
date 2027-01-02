@@ -411,8 +411,8 @@ async fn a_change_is_served_promptly_while_redis_is_down() {
     let tab = Tab::ready(&server).await;
 
     docker("stop");
-    // The first change finds the connection dead; the later ones find a
-    // reconnect that has failed.
+    // The first change finds the connection dead; the later ones cannot open
+    // another.
     for id in ["first", "second", "third"] {
         let started = Instant::now();
         change(&server, id).await;
