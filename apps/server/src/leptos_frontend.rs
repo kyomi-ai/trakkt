@@ -5,11 +5,15 @@
 //! Serves the Trunk-built SPA (index.html + WASM bundle + CSS) and
 //! falls back to index.html for client-side routing.
 
-use axum::extract::State;
+use std::convert::Infallible;
+
+use axum::Router;
+use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode};
+use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Response};
+use tower::Service;
 use tower_http::services::ServeDir;
-use tower_http::set_header::SetResponseHeader;
 
 use crate::state::AppState;
 
@@ -26,22 +30,53 @@ use crate::state::AppState;
 /// failure. `fallback` leaves the inner status alone, which is why the fallback
 /// itself must decide between 200 and 404 — see [`serve_spa_fallback`].
 ///
-/// The result is wrapped with `SetResponseHeader` to add
-/// `Cache-Control: public, max-age=31536000, immutable` to responses that don't
-/// already carry a `Cache-Control` header. Trunk adds content-hash suffixes to
-/// WASM/CSS/JS filenames, so immutable caching is safe for the files it serves.
-/// Every response [`serve_spa_fallback`] produces sets its own `Cache-Control`,
-/// so `if_not_present` never stamps a year-long lifetime on a shell or a 404.
-pub fn static_files_service<F>(
-    dist_dir: &str,
-    not_found: F,
-) -> SetResponseHeader<ServeDir<F>, HeaderValue> {
-    let svc = ServeDir::new(dist_dir).fallback(not_found);
-    SetResponseHeader::if_not_present(
-        svc,
-        axum::http::header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=31536000, immutable"),
-    )
+/// A response that sets no `Cache-Control` of its own is given one from the
+/// address it was asked for at. A file whose name carries a hash of its content
+/// (see [`is_content_hashed`]) is `immutable` for a year. Everything else is
+/// `no-cache`, because the next build puts different content at the same
+/// address: wasm-bindgen's files under `snippets/`, the copied `public/`
+/// directory and `index.html`. Every response [`serve_spa_fallback`] produces
+/// sets its own `Cache-Control`.
+pub fn static_files_service<F>(dist_dir: &str, not_found: F) -> Router
+where
+    F: Service<Request, Response = Response, Error = Infallible> + Clone + Send + Sync + 'static,
+    F::Future: Send + 'static,
+{
+    Router::new()
+        .fallback_service(ServeDir::new(dist_dir).fallback(not_found))
+        .layer(axum::middleware::from_fn(set_cache_lifetime))
+}
+
+async fn set_cache_lifetime(request: Request, next: Next) -> Response {
+    let lifetime = if is_content_hashed(request.uri().path()) {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .entry(axum::http::header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static(lifetime));
+    response
+}
+
+/// Whether `path` is one of the files Trunk names after their content:
+/// `<name>-<hex hash>.js`, `.css` or `_bg.wasm`, at the top of the dist
+/// directory. A hash in a folder name does not count.
+fn is_content_hashed(path: &str) -> bool {
+    let file = path.strip_prefix('/').unwrap_or(path);
+    let Some(stem) = [".js", ".css", "_bg.wasm"]
+        .iter()
+        .find_map(|suffix| file.strip_suffix(suffix))
+    else {
+        return false;
+    };
+    !file.contains('/')
+        && stem.rsplit_once('-').is_some_and(|(_, hash)| {
+            // A 64-bit hash written without leading zeros.
+            hash.len() >= 8 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        })
 }
 
 /// Whether `path` names a file rather than a client route.
@@ -86,9 +121,9 @@ pub async fn serve_spa_fallback(dist_dir: &str, path: &str) -> Response {
 
 /// `404` for a static file that is not in the dist directory.
 ///
-/// `no-cache` is deliberate: the immutable lifetime `static_files_service` adds
-/// to header-less responses would otherwise pin "this file does not exist" in
-/// browser and CDN caches for a year, outliving the deploy that adds the file.
+/// `no-cache` is deliberate: a hashed address would otherwise be given the
+/// year-long lifetime, pinning "this file does not exist" in browser and CDN
+/// caches past the deploy that adds the file.
 fn asset_not_found() -> Response {
     let mut response = (StatusCode::NOT_FOUND, "Not found").into_response();
     response.headers_mut().insert(

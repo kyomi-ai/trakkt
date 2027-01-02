@@ -25,7 +25,7 @@ description = "Open-source issue tracker. Linear-quality UX, single binary, self
 # Web framework
 axum = { version = "0.8", features = ["ws", "multipart"] }
 tower = "0.5"
-tower-http = { version = "0.6", features = ["cors", "limit", "normalize-path", "set-header", "trace"] }
+tower-http = { version = "0.6", features = ["cors", "limit", "normalize-path", "trace"] }
 
 # Database
 sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls-ring", "postgres", "sqlite", "mysql", "uuid", "chrono", "json", "macros", "rust_decimal", "migrate"] }
