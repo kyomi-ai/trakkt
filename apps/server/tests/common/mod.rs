@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use trakkt_auth::jwt::TokenKind;
 use trakkt_auth::mcp_session_manager::MCPSessionManager;
 use trakkt_auth::websocket::WebSocketManager;
 use trakkt_core::kv_store_memory::InMemoryKVStore;
@@ -99,6 +100,7 @@ pub fn access_token(state: &AppState, user_id: &str, workspace_id: &str) -> Stri
         user_id,
         &state.config.jwt_secret,
         TOKEN_TTL_MINUTES,
+        TokenKind::WebSession,
         extra,
     )
     .expect("mint access token")

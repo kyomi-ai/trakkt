@@ -6101,6 +6101,7 @@ dependencies = [
  "chrono",
  "dashmap",
  "futures-util",
+ "jsonwebtoken",
  "leptos",
  "leptos_axum",
  "percent-encoding",
@@ -6223,8 +6224,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8628dcc84e5a09eb3d8423d6cb682965dea9133204e8fb3efee74c2a0c259442"
 dependencies = [
  "bytes",
+ "data-encoding",
+ "http",
+ "httparse",
  "log",
  "rand 0.9.4",
+ "sha1",
  "thiserror 2.0.18",
  "utf-8",
 ]

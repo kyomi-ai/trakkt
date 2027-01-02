@@ -84,6 +84,7 @@ pub async fn create_authenticated_session(
         &user.user_id,
         jwt_secret,
         jwt_config.access_token_expire_minutes,
+        jwt::TokenKind::WebSession,
         extra,
     )?;
 

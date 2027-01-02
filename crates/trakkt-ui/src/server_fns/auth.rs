@@ -960,12 +960,12 @@ pub async fn get_ws_token() -> Result<String, ServerFnError> {
     use super::{extract_auth, extract_context};
     let auth = extract_auth().await?;
     let ctx = extract_context()?;
-    let extra = std::collections::HashMap::new();
     let token = trakkt_auth::jwt::create_access_token_str(
         &auth.user_id,
         &ctx.config.jwt_secret,
         15,
-        extra,
+        trakkt_auth::jwt::TokenKind::LiveConnection,
+        Default::default(),
     )
     .map_err(|e| ServerFnError::new(format!("Failed to create WS token: {e}")))?;
     Ok(token)

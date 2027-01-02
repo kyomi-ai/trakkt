@@ -152,6 +152,27 @@ pub async fn get_workspace_user(
     Ok(wu)
 }
 
+/// The membership that lets `user_id` into `workspace_id` now: the account is
+/// active and so is the membership. Everything that admits a person to a
+/// workspace asks this.
+pub async fn get_active_member(
+    pool: &DbPool,
+    workspace_id: &str,
+    user_id: &str,
+) -> trakkt_core::Result<Option<WorkspaceUser>> {
+    let is_pg = pool.is_postgres();
+    let bt = sql_compat::bool_true(is_pg);
+    let sql = format!(
+        "SELECT wu.* FROM workspace_users wu \
+         JOIN users u ON u.user_id = wu.user_id \
+         WHERE wu.workspace_id = $1 AND wu.user_id = $2 \
+           AND wu.active = {bt} AND u.active = {bt}"
+    );
+    let member =
+        trakkt_core::db_fetch_optional!(pool, WorkspaceUser, &sql, workspace_id, user_id)?;
+    Ok(member)
+}
+
 /// Get the user's workspace context (first active workspace, or last used).
 /// Returns (workspace, workspace_user) if found.
 pub async fn get_user_workspace_context(

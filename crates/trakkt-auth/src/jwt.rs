@@ -9,7 +9,6 @@ use chrono::{Duration, Utc};
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, TokenData, Validation, errors::ErrorKind};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 /// Claims embedded in every JWT access token.
 ///
@@ -42,28 +41,64 @@ pub struct Claims {
     pub extra: std::collections::HashMap<String, serde_json::Value>,
 }
 
-/// Create a JWT access token for the given user (UUID version, for backwards compat).
-///
-/// Generates a unique `jti` for revocation tracking, matching the Python
-/// backend's `secrets.token_urlsafe(16)` pattern.
-pub fn create_access_token(
-    user_id: Uuid,
-    secret: &str,
-    expires_minutes: i64,
-) -> trakkt_core::Result<String> {
-    create_access_token_str(&user_id.to_string(), secret, expires_minutes, Default::default())
+/// The claim that names what a website token is for.
+const TOKEN_USE: &str = "token_use";
+const TOKEN_USE_WEB: &str = "web";
+const TOKEN_USE_LIVE: &str = "live";
+/// The claim that names the connected app a token was issued to.
+const CLIENT_NAME: &str = "client_name";
+
+/// What an access token is for. Every place that takes a token says which of
+/// these it accepts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenKind {
+    /// A person signed in to the website.
+    WebSession,
+    /// An app the person connected, for the MCP tools and the REST API.
+    ConnectedApp { client_name: String },
+    /// Opens the website's live connections.
+    LiveConnection,
 }
 
-/// Create a JWT access token with extra claims (matches Python's token creation).
+impl Claims {
+    /// What the token is for, or `None` when its claims do not say exactly one
+    /// thing.
+    pub fn kind(&self) -> Option<TokenKind> {
+        match (self.extra.get(TOKEN_USE), self.extra.get(CLIENT_NAME)) {
+            (Some(token_use), None) => match token_use.as_str()? {
+                TOKEN_USE_WEB => Some(TokenKind::WebSession),
+                TOKEN_USE_LIVE => Some(TokenKind::LiveConnection),
+                _ => None,
+            },
+            (None, Some(client_name)) => Some(TokenKind::ConnectedApp {
+                client_name: client_name.as_str()?.to_owned(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Create a JWT access token of the given kind, with extra claims.
 ///
 /// The `extra` map should contain: `user_id`, `email`, `name`, `roles`,
-/// and optionally `workspace_id`, `workspace_roles`, etc.
+/// and optionally `workspace_id`, `workspace_roles`, etc. The claims that say
+/// what the token is for come from `kind` alone.
 pub fn create_access_token_str(
     sub: &str,
     secret: &str,
     expires_minutes: i64,
-    extra: std::collections::HashMap<String, serde_json::Value>,
+    kind: TokenKind,
+    mut extra: std::collections::HashMap<String, serde_json::Value>,
 ) -> trakkt_core::Result<String> {
+    extra.remove(TOKEN_USE);
+    extra.remove(CLIENT_NAME);
+    let (claim, value) = match kind {
+        TokenKind::WebSession => (TOKEN_USE, TOKEN_USE_WEB.to_owned()),
+        TokenKind::LiveConnection => (TOKEN_USE, TOKEN_USE_LIVE.to_owned()),
+        TokenKind::ConnectedApp { client_name } => (CLIENT_NAME, client_name),
+    };
+    extra.insert(claim.into(), value.into());
+
     let now = Utc::now();
     let jti = generate_jti();
     let claims = Claims {
@@ -80,6 +115,15 @@ pub fn create_access_token_str(
         &EncodingKey::from_secret(secret.as_bytes()),
     )
     .map_err(|e| trakkt_core::Error::Internal(format!("jwt encode: {e}")))
+}
+
+/// Validate a token that must be a website session.
+pub fn validate_web_session(token: &str, secret: &str) -> trakkt_core::Result<TokenData<Claims>> {
+    let data = validate_token(token, secret)?;
+    match data.claims.kind() {
+        Some(TokenKind::WebSession) => Ok(data),
+        _ => Err(trakkt_core::Error::Unauthorized("not a web session".into())),
+    }
 }
 
 /// Create an opaque refresh token.
@@ -134,6 +178,71 @@ pub fn validate_token(token: &str, secret: &str) -> trakkt_core::Result<TokenDat
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
+
+    fn create_access_token(
+        user_id: Uuid,
+        secret: &str,
+        expires_minutes: i64,
+    ) -> trakkt_core::Result<String> {
+        create_access_token_str(
+            &user_id.to_string(),
+            secret,
+            expires_minutes,
+            TokenKind::WebSession,
+            Default::default(),
+        )
+    }
+
+    fn kind_of(claims: serde_json::Value) -> Option<TokenKind> {
+        let mut claims = claims;
+        claims["sub"] = "user".into();
+        claims["exp"] = 0.into();
+        claims["iat"] = 0.into();
+        serde_json::from_value::<Claims>(claims)
+            .expect("claims")
+            .kind()
+    }
+
+    #[test]
+    fn kind_is_read_from_the_claim_that_names_it() {
+        use serde_json::json;
+        assert_eq!(kind_of(json!({"token_use": "web"})), Some(TokenKind::WebSession));
+        assert_eq!(kind_of(json!({"token_use": "live"})), Some(TokenKind::LiveConnection));
+        assert_eq!(
+            kind_of(json!({"client_name": "Editor"})),
+            Some(TokenKind::ConnectedApp { client_name: "Editor".into() })
+        );
+    }
+
+    #[test]
+    fn claims_that_do_not_say_exactly_one_thing_have_no_kind() {
+        use serde_json::json;
+        for claims in [
+            json!({}),
+            json!({"email": "user@example.test"}),
+            json!({"token_use": "other"}),
+            json!({"token_use": 1}),
+            json!({"token_use": null}),
+            json!({"client_name": 1}),
+            json!({"token_use": "web", "client_name": "Editor"}),
+            json!({"token_use": "live", "client_name": "Editor"}),
+        ] {
+            assert_eq!(kind_of(claims.clone()), None, "{claims}");
+        }
+    }
+
+    #[test]
+    fn the_kind_asked_for_is_the_kind_minted() {
+        let extra = std::collections::HashMap::from([
+            ("client_name".to_owned(), serde_json::json!("Editor")),
+            ("token_use".to_owned(), serde_json::json!("live")),
+        ]);
+        let token = create_access_token_str("user", "secret", 5, TokenKind::WebSession, extra)
+            .expect("mint");
+        let data = validate_web_session(&token, "secret").expect("a web session");
+        assert_eq!(data.claims.kind(), Some(TokenKind::WebSession));
+    }
 
     #[test]
     fn roundtrip_access_token() {
@@ -145,7 +254,7 @@ mod tests {
 
         assert_eq!(decoded.claims.sub, user_id.to_string());
         assert!(decoded.claims.jti.is_some(), "access tokens must have jti");
-        assert!(decoded.claims.extra.is_empty(), "Rust-created tokens have no extra fields");
+        assert_eq!(decoded.claims.extra.len(), 1, "only the claim naming the kind");
     }
 
     #[test]

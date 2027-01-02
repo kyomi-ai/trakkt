@@ -35,6 +35,12 @@
 pub mod common;
 #[path = "postgres_dialect/web_session.rs"]
 mod web_session;
+#[path = "postgres_dialect/live_connections.rs"]
+mod live_connections;
+#[path = "postgres_dialect/tokens.rs"]
+mod tokens;
+#[path = "postgres_dialect/account_access.rs"]
+mod account_access;
 #[path = "postgres_dialect/mcp_sign_in.rs"]
 mod mcp_sign_in;
 pub mod server_pages;

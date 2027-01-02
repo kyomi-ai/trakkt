@@ -53,6 +53,9 @@ const BASE_RECONNECT_DELAY_MS: u32 = 1000;
 
 /// Maximum reconnect delay in milliseconds (30 seconds).
 const MAX_RECONNECT_DELAY_MS: u32 = 30_000;
+/// Close code for a user who may not have this workspace's data
+/// (`apps/server/src/routes/websocket.rs`).
+const CLOSE_FORBIDDEN: u16 = 4003;
 
 /// Shared mutable state for the WebSocket connection.
 ///
@@ -396,9 +399,10 @@ fn do_connect(
         onclose_conn.set(ConnectionState::Disconnected);
         onclose_state.borrow_mut().ws = None;
 
-        // Only attempt reconnection if not intentionally closed.
+        // Reconnect unless this tab closed the socket, or the server refused
+        // it: a fresh token would be refused the same way.
         let intentional = onclose_state.borrow().intentional_close;
-        if !intentional {
+        if !intentional && code != CLOSE_FORBIDDEN {
             schedule_reconnect(
                 onclose_state.clone(),
                 onclose_conn.clone(),

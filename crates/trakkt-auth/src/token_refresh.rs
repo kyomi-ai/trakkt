@@ -86,6 +86,7 @@ pub async fn refresh_tokens(
         &user_data.user_id,
         jwt_secret,
         jwt_config.access_token_expire_minutes,
+        jwt::TokenKind::WebSession,
         extra,
     )?;
 

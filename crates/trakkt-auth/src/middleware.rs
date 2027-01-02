@@ -81,7 +81,8 @@ where
         // Try Authorization header first, then cookie
         let token = extract_token(parts)?;
 
-        let token_data = jwt::validate_token(&token, &auth_state.jwt_secret)?;
+        // Website functions take a website session and nothing else.
+        let token_data = jwt::validate_web_session(&token, &auth_state.jwt_secret)?;
 
         // Get user_id from claims — Python puts it in the `extra` map as "user_id"
         let user_id = token_data.claims.extra
@@ -114,7 +115,7 @@ where
             // Fetch fresh workspace details from database
             match crate::user_service::get_workspace(&auth_state.db, ws_id).await {
                 Ok(Some(ws)) => {
-                    match crate::user_service::get_workspace_user(&auth_state.db, ws_id, &user_id).await {
+                    match crate::user_service::get_active_member(&auth_state.db, ws_id, &user_id).await {
                         Ok(Some(wu)) => {
                             workspace_ctx.workspace_id = Some(ws_id.to_string());
                             workspace_ctx.workspace_name = ws.name.clone();

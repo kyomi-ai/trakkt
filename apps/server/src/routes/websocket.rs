@@ -6,7 +6,8 @@
 //! - `GET /ws/{user_id}` — Authenticated WebSocket for logged-in users
 //!
 //! Supports the sync protocol (bootstrap + delta) for real-time entity
-//! synchronization. Personal mode bypasses JWT auth (single-user, no login).
+//! synchronization. Takes a live connection token from an active member of the
+//! workspace. Personal mode bypasses both (single-user, no login).
 
 use axum::{
     extract::{ws, Path, Query, State},
@@ -16,7 +17,8 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 
 use trakkt_auth::websocket::manager::{CatchUpFlag, CatchUpGuard, ConnectionHandle, WsSender};
-use trakkt_auth::{jwt, user_service};
+use trakkt_auth::jwt::{self, TokenKind};
+use trakkt_auth::user_service;
 use trakkt_types::models::{
     Comment, Favorite, IssueWithDetails, Label, Notification, Project, ProjectMilestone, Status,
     Team, View, WorkspaceSettingsSnapshot,
@@ -66,9 +68,9 @@ const MAX_DELTA_BATCHES: usize = 50;
 /// 1. In personal mode: skip JWT auth, use hardcoded user/workspace IDs
 /// 2. In multi-user mode:
 ///    a. Extract JWT from `?token=` query parameter
-///    b. Validate JWT signature and expiry
-///    c. Look up user in database, verify active status
-///    d. Verify path user_id matches JWT user_id
+///    b. Validate signature and expiry, and that it is a live connection token
+///    c. Verify path user_id matches the token's user
+///    d. Verify the account is active and a member of the path's workspace
 /// 3. Register connection with WebSocketManager
 /// 4. Spawn inbound/outbound tasks
 pub async fn ws_handler(
@@ -126,6 +128,8 @@ async fn handle_authenticated_ws(
     // Outbound task: forwards messages from WebSocketManager + periodic pings.
     // Pings every 45s keep the connection alive through reverse proxies.
     let user_id_for_send = user_id.clone();
+    // Carries the close code of a sync request that was refused.
+    let (refuse_tx, mut refuse_rx) = tokio::sync::oneshot::channel::<(u16, &'static str)>();
     let mut send_task = tokio::spawn(async move {
         let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(45));
         ping_interval.tick().await; // consume the immediate first tick
@@ -142,6 +146,13 @@ async fn handle_authenticated_ws(
                         None => break, // channel closed
                     }
                 }
+                Ok((code, reason)) = &mut refuse_rx => {
+                    let frame = ws::CloseFrame { code, reason: reason.into() };
+                    if ws_sender.send(ws::Message::Close(Some(frame))).await.is_err() {
+                        tracing::debug!("WS refusal close failed");
+                    }
+                    break;
+                }
                 _ = ping_interval.tick() => {
                     if ws_sender.send(ws::Message::Ping(vec![].into())).await.is_err() {
                         break;
@@ -157,6 +168,7 @@ async fn handle_authenticated_ws(
     let db_clone = state.db.clone();
     let user_id_for_recv = user_id.clone();
     let workspace_id_for_recv = workspace_id.clone();
+    let is_personal = state.config.is_personal();
     // `conn_tx` is moved into this task and lives as long as it does, so the
     // outbound channel stays open for the connection's whole lifetime. That is
     // why closing this socket takes the explicit `kill` signal plus the aborts
@@ -165,6 +177,12 @@ async fn handle_authenticated_ws(
         while let Some(Ok(msg)) = ws_receiver.next().await {
             match msg {
                 ws::Message::Text(text) => {
+                    if !is_personal
+                        && let Err(refusal) =
+                            admit(&db_clone, &workspace_id_for_recv, &user_id_for_recv).await
+                    {
+                        return Some(refusal);
+                    }
                     handle_client_message(
                         &text,
                         &user_id_for_recv,
@@ -181,6 +199,7 @@ async fn handle_authenticated_ws(
             }
         }
         tracing::debug!("WS recv task ended for user {user_id_for_recv}");
+        None
     });
 
     // Wait for either side to finish, or for the manager to kill this
@@ -190,7 +209,16 @@ async fn handle_authenticated_ws(
     // the socket open after the loser is discarded.
     tokio::select! {
         _ = &mut send_task => {}
-        _ = &mut recv_task => {}
+        received = &mut recv_task => {
+            if let Ok(Some(refusal)) = received
+                && refuse_tx.send(refusal).is_ok()
+                && tokio::time::timeout(std::time::Duration::from_secs(10), &mut send_task)
+                    .await
+                    .is_err()
+            {
+                tracing::debug!("WS refusal close timed out");
+            }
+        }
         _ = kill.notified() => {
             tracing::warn!(
                 user_id = %user_id,
@@ -252,6 +280,10 @@ async fn authenticate_ws(
             return AuthResult::Err { code: CLOSE_AUTH_REQUIRED, reason: "Authentication failed" };
         }
     };
+    if claims.kind() != Some(TokenKind::LiveConnection) {
+        tracing::warn!("WebSocket rejected: not a live connection token");
+        return AuthResult::Err { code: CLOSE_AUTH_REQUIRED, reason: "Authentication failed" };
+    }
 
     let jwt_user_id = &claims.sub;
 
@@ -267,27 +299,35 @@ async fn authenticate_ws(
         return AuthResult::Err { code: CLOSE_FORBIDDEN, reason: "User ID mismatch" };
     }
 
-    // 4. Look up user in database and verify active status.
-    let user = match user_service::get_user_by_id(&state.db, jwt_user_id).await {
-        Ok(Some(user)) => user,
-        Ok(None) => {
-            tracing::warn!("WebSocket rejected: user not found: {jwt_user_id}");
-            return AuthResult::Err { code: CLOSE_FORBIDDEN, reason: "User not found" };
-        }
-        Err(e) => {
-            tracing::error!("WebSocket user lookup failed: {e}");
-            return AuthResult::Err { code: CLOSE_AUTH_REQUIRED, reason: "Authentication failed" };
-        }
-    };
-
-    if !user.active {
-        tracing::warn!("WebSocket rejected: user disabled: {jwt_user_id}");
-        return AuthResult::Err { code: CLOSE_FORBIDDEN, reason: "Account disabled" };
+    // 4. Verify the account and its membership of that workspace.
+    if let Err((code, reason)) = admit(&state.db, &workspace_id, jwt_user_id).await {
+        return AuthResult::Err { code, reason };
     }
 
     AuthResult::Ok {
         user_id: jwt_user_id.clone(),
         workspace_id,
+    }
+}
+
+/// Whether the user may be sent the workspace's data now, and if not, how to
+/// close the connection. Only a refusal is final: after a database error the
+/// client tries again.
+async fn admit(
+    db: &trakkt_core::DbPool,
+    workspace_id: &str,
+    user_id: &str,
+) -> Result<(), (u16, &'static str)> {
+    match user_service::get_active_member(db, workspace_id, user_id).await {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => {
+            tracing::warn!(user_id, workspace_id, "WebSocket rejected: not an active member");
+            Err((CLOSE_FORBIDDEN, "Workspace access denied"))
+        }
+        Err(e) => {
+            tracing::error!("WebSocket membership check failed: {e}");
+            Err((CLOSE_AUTH_REQUIRED, "Authentication failed"))
+        }
     }
 }
 
