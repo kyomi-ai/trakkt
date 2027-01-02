@@ -8,7 +8,6 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use leptos::server_fn::ServerFn;
-use trakkt_auth::token_service::{self, DeviceInfo};
 use trakkt_core::{DbPool, db_execute, db_fetch_scalar, dual_backend_test, sql_compat};
 use trakkt_server::state::AppState;
 use trakkt_ui::server_fns::{
@@ -18,8 +17,9 @@ use trakkt_ui::server_fns::{
 
 use super::{
     USER, WORKSPACE, common, seed_tenancy,
-    sign_in_support::{Reply, send, sign_in, state_on},
-    tokens::{connect_app, live_token, token, token_with_claims},
+    sign_in_support::{Reply, send, state_on},
+    tokens::{connect_app, live_token, token, token_with_claims, web_token},
+    web_session::store_token,
 };
 
 /// The account functions, each with a request that succeeds for its owner.
@@ -108,14 +108,10 @@ async fn account_rows(db: &DbPool) -> (i64, i64, i64) {
     )
 }
 
-fn cookie_token(cookie: &str) -> String {
-    cookie.split_once('=').expect("a cookie pair").1.to_owned()
-}
-
 dual_backend_test! {
     async fn account_functions_accept_a_website_session(db) {
         let state = setup(db).await;
-        let session = cookie_token(&sign_in(&state, USER).await);
+        let session = web_token(&state, USER).await;
         for carried in CARRIED {
             // No password, and an authenticator app to turn off.
             db_execute!(db, "DELETE FROM user_auth_methods").expect("reset the methods");
@@ -201,24 +197,6 @@ dual_backend_test! {
 
 // ── Sessions signed in before their tokens named a use ─────────────────────
 
-async fn store_session(db: &DbPool, raw: &str) {
-    token_service::store_refresh_token(
-        db,
-        USER,
-        &token_service::hash_refresh_token(raw),
-        chrono::Utc::now() + chrono::Duration::days(1),
-        &DeviceInfo {
-            user_agent: None,
-            ip_address: None,
-            country_code: None,
-            oauth_client_id: None,
-        },
-        "family-web",
-    )
-    .await
-    .expect("store a session");
-}
-
 /// What such a browser sends: an access token with no `token_use`, and its
 /// refresh token.
 fn older_cookies(state: &AppState, raw: &str) -> String {
@@ -265,7 +243,7 @@ dual_backend_test! {
     /// The request is served, and the browser is left holding a website session.
     async fn an_older_session_is_renewed_by_its_next_request(db) {
         let state = setup(db).await;
-        store_session(db, "older").await;
+        store_token(db, "older", "family-web", None).await;
         let names = &trakkt_core::constants::get().cookies;
 
         let reply = create_key(&state, &older_cookies(&state, "older")).await;
@@ -296,7 +274,7 @@ dual_backend_test! {
     /// same cookies, are all served and the session stays signed in.
     async fn an_older_session_is_renewed_by_requests_sent_at_once(db) {
         let state = setup(db).await;
-        store_session(db, "older").await;
+        store_token(db, "older", "family-web", None).await;
         let names = &trakkt_core::constants::get().cookies;
         let cookies = older_cookies(&state, "older");
 
@@ -330,7 +308,7 @@ dual_backend_test! {
     /// The page load's own refresh call, made with the older cookies.
     async fn an_older_session_is_renewed_by_a_page_load(db) {
         let state = setup(db).await;
-        store_session(db, "older").await;
+        store_token(db, "older", "family-web", None).await;
         let names = &trakkt_core::constants::get().cookies;
         let reply = send(
             &state,
@@ -364,7 +342,7 @@ impl Credentials {
         .await
         .expect("an API key");
         Self {
-            session: cookie_token(&sign_in(state, USER).await),
+            session: web_token(state, USER).await,
             app: connect_app(state, USER).await.access_token,
             key,
         }
@@ -380,7 +358,7 @@ impl Credentials {
     }
 }
 
-async fn restore(db: &DbPool) {
+pub(super) async fn restore(db: &DbPool) {
     let bt = sql_compat::bool_true(db.is_postgres());
     db_execute!(db, "DELETE FROM workspace_users WHERE workspace_id = $1 AND user_id = $2", WORKSPACE, USER)
         .expect("clear the membership");

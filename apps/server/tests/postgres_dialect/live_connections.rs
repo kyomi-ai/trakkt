@@ -8,9 +8,9 @@ use trakkt_core::{DbPool, db_execute, dual_backend_test, sql_compat};
 use trakkt_server::state::AppState;
 
 use super::{
-    USER, WORKSPACE, create_issue, seed_tenancy, server_pages::WithFrontend,
+    USER, WORKSPACE, account_access::restore, create_issue, seed_tenancy, server_pages::WithFrontend,
     sign_in_support,
-    tokens::{connect_app, live_token, token_with_claims},
+    tokens::{connect_app, live_token, token_with_claims, web_token},
 };
 
 const TITLE: &str = "visible to members only";
@@ -101,12 +101,6 @@ async fn setup(db: &DbPool) -> (WithFrontend, std::net::SocketAddr) {
     (state, address)
 }
 
-/// The token of a website session for the seeded user.
-async fn web_token(state: &AppState) -> String {
-    let cookie = sign_in_support::sign_in(state, USER).await;
-    cookie.split_once('=').expect("a cookie pair").1.to_owned()
-}
-
 dual_backend_test! {
     /// A member is sent the workspace's data.
     async fn live_connection_accepts_a_member_of_the_workspace(db) {
@@ -154,7 +148,6 @@ dual_backend_test! {
             format!("UPDATE workspace_users SET active = {bf} WHERE user_id = '{USER}'"),
             format!("UPDATE users SET active = {bf} WHERE user_id = '{USER}'"),
         ];
-        let bt = sql_compat::bool_true(db.is_postgres());
         for ending in &endings {
             for message in [
                 r#"{"type":"sync_bootstrap"}"#,
@@ -173,14 +166,7 @@ dual_backend_test! {
                 let refused = receive(&mut open_after).await;
                 assert_eq!(refused.closed, Some(FORBIDDEN), "{ending}");
 
-                db_execute!(db, &format!("DELETE FROM workspace_users WHERE user_id = '{USER}'"))
-                    .expect("clear the membership");
-                db_execute!(db, &format!(
-                    "INSERT INTO workspace_users (workspace_id, user_id, role, active) \
-                     VALUES ('{WORKSPACE}', '{USER}', 'workspace_admin', {bt})"
-                )).expect("restore the membership");
-                db_execute!(db, &format!("UPDATE users SET active = {bt} WHERE user_id = '{USER}'"))
-                    .expect("restore the account");
+                restore(db).await;
             }
         }
     }
@@ -194,7 +180,7 @@ dual_backend_test! {
         let unnamed = token_with_claims(&state, USER, serde_json::json!({}));
         for (case, token) in [
             ("an app's token", app.access_token),
-            ("a website session", web_token(&state).await),
+            ("a website session", web_token(&state, USER).await),
             ("a token that names no use", unnamed),
         ] {
             let mut socket = open_live(address, WORKSPACE, USER, &token).await;
@@ -218,7 +204,7 @@ dual_backend_test! {
         let app = connect_app(&state, USER).await;
         for (case, token) in [
             ("an app's token", app.access_token),
-            ("a website session", web_token(&state).await),
+            ("a website session", web_token(&state, USER).await),
         ] {
             let mut socket = open(address, &format!("/ws/connect/terminal?token={token}")).await;
             let received = receive(&mut socket).await;
@@ -237,7 +223,7 @@ dual_backend_test! {
         )
         .await
         .expect("an API key");
-        for (case, token) in [("an API key", key), ("a website session", web_token(&state).await)] {
+        for (case, token) in [("an API key", key), ("a website session", web_token(&state, USER).await)] {
             let mut socket = open_agent(address, &token).await;
             assert_eq!(receive(&mut socket).await.closed, None, "{case}");
         }

@@ -16,10 +16,10 @@
 //!
 //! Two auth methods are supported, tried in order:
 //!
-//! 1. **JWT (OAuth 2.0)** — `Authorization: Bearer <jwt>`. The `AuthUser`
-//!    extractor validates the JWT and loads workspace context from the database.
-//!    This is the standard path for MCP clients that use OAuth 2.0 (Claude Code,
-//!    Cursor).
+//! 1. **JWT (OAuth 2.0)** — `Authorization: Bearer <jwt>`.
+//!    [`auth_shared::resolve_auth`] accepts a connected app's token or a website
+//!    session and checks the workspace membership. This is the standard path for
+//!    MCP clients that use OAuth 2.0 (Claude Code, Cursor).
 //!
 //! 2. **API token (legacy)** — `Authorization: Bearer <trakkt-...>`. Raw Bearer
 //!    tokens created in workspace settings, stored hashed (SHA-256) in the

@@ -29,7 +29,7 @@ async fn state_on(db: &DbPool) -> AppState {
 
 /// Store a refresh token as sign-in does: a web session has no OAuth client,
 /// an MCP grant names one.
-async fn store_token(db: &DbPool, raw: &str, family: &str, client: Option<&str>) -> String {
+pub(super) async fn store_token(db: &DbPool, raw: &str, family: &str, client: Option<&str>) -> String {
     token_service::store_refresh_token(
         db,
         USER,

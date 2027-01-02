@@ -29,6 +29,12 @@ pub fn token_with_claims(state: &AppState, user_id: &str, claims: serde_json::Va
     .expect("sign the claims")
 }
 
+/// The token of a website session for `user`.
+pub async fn web_token(state: &AppState, user: &str) -> String {
+    let cookie = sign_in(state, user).await;
+    cookie.split_once('=').expect("a cookie pair").1.to_owned()
+}
+
 /// The token the signed-in `user`'s browser opens a live connection with.
 pub async fn live_token(state: &AppState, user: &str) -> String {
     use leptos::server_fn::ServerFn;
