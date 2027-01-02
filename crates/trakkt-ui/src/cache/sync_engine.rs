@@ -278,6 +278,14 @@ pub fn start_sync_engine(
                         &broadcast_connect,
                         SyncBroadcastMessage::Reset,
                     );
+                    // The cursor can still be on its way to the cache: a socket
+                    // that closed just after `sync_complete` reads as having none
+                    // while the write is queued. Rewound behind it, so that an
+                    // interrupted bootstrap is started again rather than resumed
+                    // as a delta over an emptied cache.
+                    writer_connect.enqueue(IdbOp::SetCursor {
+                        cursor: "0".to_owned(),
+                    });
                     // The clears must complete before the server starts streaming,
                     // or a clear could land on top of freshly bootstrapped rows.
                     writer_connect.flush().await;
@@ -1131,6 +1139,93 @@ mod wasm_tests {
             cached_label_count(wid).await == 0
         })
         .await;
+    }
+
+    // ── What a connect does to the cursor (TRA-10128) ──────────────────────
+
+    async fn cached_cursor(workspace_id: &str) -> Option<String> {
+        let cache_db = match db::init_cache_db(workspace_id).await {
+            Ok(cache_db) => cache_db,
+            Err(e) => panic!("failed to open cache db: {e}"),
+        };
+        match db::get_last_sync_id(&cache_db, workspace_id).await {
+            Ok(cursor) => cursor,
+            Err(e) => panic!("failed to read the cursor: {e}"),
+        }
+    }
+
+    /// The socket closed just after `sync_complete`, and came back while that
+    /// stream's writes, its cursor last, were still queued. The connect reads no
+    /// cursor and wipes the cache, so the queued cursor must not outlive the
+    /// wipe: should this bootstrap be interrupted too, the next connect would
+    /// ask for a delta over an empty cache.
+    #[wasm_bindgen_test]
+    async fn a_cursor_queued_before_a_cursorless_connect_does_not_outlive_the_wipe() {
+        boot_leptos_executor();
+        let component = Owner::new();
+        component.set();
+
+        let wid = "ws-cursor-queued";
+        let store = SyncStore::new();
+        store.set_initialized(true);
+        let ws = websocket::disconnected();
+        let engine_owner = Owner::new();
+        let writer = start_sync_engine(&engine_owner, &ws, &store, wid, None);
+
+        // Enough writes that the cursor behind them is still queued when the
+        // connect reads it.
+        for i in 0..SEEDED_LABELS {
+            writer.enqueue(IdbOp::Upsert {
+                entity_type: entity_types::LABEL.to_owned(),
+                entity_id: format!("label-{i}"),
+                json: "{}".to_owned(),
+                ts: "2026-07-26T00:00:00Z".to_owned(),
+            });
+        }
+        writer.enqueue(IdbOp::SetCursor {
+            cursor: "41".to_owned(),
+        });
+        ws.connection_state.set(ConnectionState::Connected);
+
+        wait_until("the store to be reset for a bootstrap", async || {
+            !store.initialized().get_untracked()
+        })
+        .await;
+        writer.flush().await;
+
+        assert_eq!(cached_label_count(wid).await, 0);
+        assert_eq!(cached_cursor(wid).await.as_deref(), Some("0"));
+    }
+
+    /// The rewind belongs to the cursor-less connect alone: a reconnect with a
+    /// cursor keeps both it and the cache, and asks only for what it missed.
+    #[wasm_bindgen_test]
+    async fn a_reconnect_with_a_cursor_keeps_it_and_the_cache() {
+        boot_leptos_executor();
+        let component = Owner::new();
+        component.set();
+
+        let wid = "ws-cursor-kept";
+        seed_labels(wid).await;
+        let store = SyncStore::new();
+        store.set_initialized(true);
+        let ws = websocket::disconnected();
+        let engine_owner = Owner::new();
+        let writer = start_sync_engine(&engine_owner, &ws, &store, wid, None);
+        writer.enqueue(IdbOp::SetCursor {
+            cursor: "41".to_owned(),
+        });
+        writer.flush().await;
+
+        ws.connection_state.set(ConnectionState::Connected);
+        // Nothing observable happens on this path without a socket, so allow the
+        // connect time to read its cursor and then drain whatever it queued.
+        TimeoutFuture::new(500).await;
+        writer.flush().await;
+
+        assert!(store.initialized().get_untracked());
+        assert_eq!(cached_label_count(wid).await, SEEDED_LABELS);
+        assert_eq!(cached_cursor(wid).await.as_deref(), Some("41"));
     }
 
     /// The other half of the same question: that re-run must leave the *rest* of
